@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "3.2.1",
+  "version": "3.2.8",
   "upstreamRepository": "https://github.com/SongZX0106/PickCode",
   "upstreamCommit": "07f9fed59122d7f2210a825aadedc2a913a83176",
   "note": "Production source snapshot with authorized downstream modifications; no private data or workflow history.",
@@ -51,7 +51,9 @@
     "scripts/ai-task.mjs",
     "scripts/ai-evidence.mjs",
     "scripts/ai-context.mjs",
-    "scripts/ai-server.mjs"
+    "scripts/ai-server.mjs",
+    "android/install.ps1",
+    "docs/android-install.md"
   ],
   "omittedFiles": [
     {
@@ -83,7 +85,7 @@
     {
       "path": "android/app/build.gradle",
       "size": 3561,
-      "sha256": "c55827bc4dcf4eefdefbd2e465e9b1f71dbd6d289654a1f2d980789c65f15b16"
+      "sha256": "73b62d9934bddf7cf6bb9bae31942103b6ca9922dd0ea0bee1dc30ba3321acbf"
     },
     {
       "path": "android/app/src/main/AndroidManifest.xml",
@@ -112,8 +114,8 @@
     },
     {
       "path": "android/app/src/main/java/local/pickcode/assistant/AssistantStore.java",
-      "size": 13211,
-      "sha256": "0d23bbbdf60705e8873bd5ff2558e9a7c7be44425baf510c6e1ce07960683f5c"
+      "size": 15587,
+      "sha256": "d9115b3f236fffc1158127b6842a05d55f1c43b8f3554f86925fa4f2789856b6"
     },
     {
       "path": "android/app/src/main/java/local/pickcode/assistant/BackendRoutes.java",
@@ -122,8 +124,8 @@
     },
     {
       "path": "android/app/src/main/java/local/pickcode/assistant/CoreEngine.java",
-      "size": 3393,
-      "sha256": "978082d8310761bbec099ea64224aa29eb9b5518076b75c78e840153bd8808d7"
+      "size": 4771,
+      "sha256": "ecaf80095c7bb69722999ff93fc7fc71285f44fb52b77396518595beca9a0749"
     },
     {
       "path": "android/app/src/main/java/local/pickcode/assistant/DeepSeekClient.java",
@@ -132,8 +134,8 @@
     },
     {
       "path": "android/app/src/main/java/local/pickcode/assistant/InteractionDiagnostics.java",
-      "size": 11539,
-      "sha256": "b73af903975c9e24c44fe8a2dd865f70bd3ffa0587b837edc8f0457ea090029b"
+      "size": 21441,
+      "sha256": "c8091467b697442b8f91810886370222e60dbea7e134a85a366aaeb66e1b7f21"
     },
     {
       "path": "android/app/src/main/java/local/pickcode/assistant/LargeWidgetProvider.java",
@@ -162,8 +164,8 @@
     },
     {
       "path": "android/app/src/main/java/local/pickcode/assistant/OnlineSyncManager.java",
-      "size": 97304,
-      "sha256": "ffcbaeaabec71dc779eb12a5d9a44dbef29f8f15713132c1c87a868636bbbddc"
+      "size": 101487,
+      "sha256": "64e43839b239cf1279843234b473ad2fd45ebf530601e71a063bc22e012ef07c"
     },
     {
       "path": "android/app/src/main/java/local/pickcode/assistant/OnlineSyncScheduler.java",
@@ -242,8 +244,8 @@
     },
     {
       "path": "android/app/src/main/java/local/pickcode/assistant/WidgetModel.java",
-      "size": 30448,
-      "sha256": "cff1620456cca19d7f4ac316e2f6984e0424c9caf61bd199a30f15b12eb485de"
+      "size": 30726,
+      "sha256": "f25ac96ec3b05fbe16da197ba8a249a3a7c12fe3d2dc7f992424be8b7c526081"
     },
     {
       "path": "android/app/src/main/java/local/pickcode/assistant/WidgetRenderer.java",
@@ -486,6 +488,11 @@
       "sha256": "57931b17dd228e5c24dac90e815d0bf82477e831a4618dfab4136f5446b42a9f"
     },
     {
+      "path": "android/install.ps1",
+      "size": 8055,
+      "sha256": "d57e33d59e67aded7018e06ebf5cdc6551446ec4ba256a095b13c72059bf5e8a"
+    },
+    {
       "path": "android/settings.gradle",
       "size": 289,
       "sha256": "49842677e3ac3030b25afba1b6d2a744356f7b1505a257f4251655a4700a35b8"
@@ -512,8 +519,8 @@
     },
     {
       "path": "components/OrderOverview.vue",
-      "size": 20615,
-      "sha256": "e63525514f0cc339bdd20aaa7f0f3e61e73db3edf7b35b68168db22793b81d78"
+      "size": 21407,
+      "sha256": "6220691de7cf2dee9086472ad0a1acad0a90b1200b918203fcbb51d754c3ce9a"
     },
     {
       "path": "components/ParcelJourney.vue",
@@ -552,13 +559,18 @@
     },
     {
       "path": "core/package-presentation.js",
-      "size": 9459,
-      "sha256": "0c9d5acb868ca4658bc4e7ab3b1f3b9f678e2c02deb9d7dfff722bcd2ff84aec"
+      "size": 9955,
+      "sha256": "b8495261ac74112d3a45e0c423f06f7328700eabb46de68910ea187a64470bb0"
     },
     {
       "path": "core/pickcode-core.js",
-      "size": 197050,
-      "sha256": "ddf1ea8ad40e8e738a9d7875f9e4cf335737ef9340c76606ec2e37947dc57ba1"
+      "size": 209964,
+      "sha256": "c5b58ab4c7a2699cfb3ca687426a35f5329c76e8a02b09aaeadfb23e896d7c47"
+    },
+    {
+      "path": "docs/android-install.md",
+      "size": 1907,
+      "sha256": "a10a244c5b029f6b31af23f812991ad16cc4fa2e15e0bb9c854257fdc55d7e12"
     },
     {
       "path": "index.html",
@@ -578,17 +590,17 @@
     {
       "path": "manifest.json",
       "size": 3241,
-      "sha256": "80a213ed44e104c17be1ce2ee2e0c84684c4de2d526b4eaf9f2e3b89e9577f04"
+      "sha256": "d91e3f6ea4adff8f42e901ebaf2a4608aa425d2ebb8b7f642794d16520165c02"
     },
     {
       "path": "package-lock.json",
       "size": 256607,
-      "sha256": "24608b0fd9ea046fd4cf41ad3ca3f01370259958ddf108dda9a4dec5accfd226"
+      "sha256": "3c9e82e410a080c706c5d2938d16332fa3912e4e97b57910d7a219c2fe52d8a8"
     },
     {
       "path": "package.json",
       "size": 1727,
-      "sha256": "d2188b0feaa0632225c5c1c62f96cc6c5c2e3cbf8daf3f6beb2f652965a98e29"
+      "sha256": "fabc0e0ef793c8d38230aad9aa85cbc4fc1ad2b6e6ae7a3b4a3680b021f453b2"
     },
     {
       "path": "pages.json",
@@ -617,8 +629,8 @@
     },
     {
       "path": "pages/my/changelog.vue",
-      "size": 51485,
-      "sha256": "c51bd7cf5fe8d1d23d135d403977ed2e6473a7ac4d1731b96a2f8cca0d6f6e43"
+      "size": 54521,
+      "sha256": "0040a96f003543f79d56cb9af1f5070cd05deb430fb41ab0d0ce5b9eeb062b73"
     },
     {
       "path": "pages/my/faq.vue",
@@ -662,8 +674,8 @@
     },
     {
       "path": "pages/packages/index.vue",
-      "size": 78984,
-      "sha256": "7c931e9666970464bc6f79a220e7ecde79354f8eda5d60f8c01396a512c350b5"
+      "size": 80041,
+      "sha256": "2fde3f3cf1e2bdbd236b27a9ca0dd214fa91e664a11e5bc84333a90733b3de9e"
     },
     {
       "path": "scripts/ai-context.mjs",
@@ -732,8 +744,8 @@
     },
     {
       "path": "server/src/logistics-rules.js",
-      "size": 29049,
-      "sha256": "201f960f2f194365338386efefd60d5bb0b5e9a384f1682bf4410b20286583ed"
+      "size": 31652,
+      "sha256": "405875463fd34df27dac6b30fd523a632c2db73b5416be1e204c3ca151aca3a4"
     },
     {
       "path": "services/ai-service-view.js",
@@ -742,8 +754,8 @@
     },
     {
       "path": "services/assistant.js",
-      "size": 44503,
-      "sha256": "e2fc98412f6053f21d107ea66ebfa71eb943294edfad6ce3dbc661a6681535c4"
+      "size": 44541,
+      "sha256": "f3a73eeb3a9015530a07fc521d4dd979f90c72573f76617e83098ed205cfb4f4"
     },
     {
       "path": "services/item-patch.js",
@@ -2630,7 +2642,7 @@
     {
       "path": "README.md",
       "size": 2054,
-      "sha256": "bf78403f67c7ac1a308f790a96efcd1d98b6f33d429a7ff8dd0f7d1e76a61d5e"
+      "sha256": "1b214f46ee26d354e048da18e778f6e0586a1bdda5343c0595190b4449cfd6ab"
     },
     {
       "path": ".gitignore",

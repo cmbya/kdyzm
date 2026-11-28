@@ -3,7 +3,8 @@ var PickCodeCore = (function () {
   'use strict';
   var logistics = typeof PickCodeLogistics !== 'undefined' ? PickCodeLogistics : globalThis.PickCodeLogistics;
   var stationRecognitionCache={};
-  var snapshotIndex=null;
+  var carrierRecognitionCache=Object.create(null);
+  var snapshotIndex=null,matchingIndex=null;
   function text(value, max) { return typeof value === 'string' ? value.slice(0, max || 4096) : ''; }
   function productImageUrl(value) {
     if (typeof value !== 'string' || value.length > 2048) return '';
@@ -82,6 +83,9 @@ var PickCodeCore = (function () {
     }
     return remaining.trim().slice(0, 120);
   }
+  function preferredSmsAddress(body, address) {
+    return !address || logistics.pickupAddressPlaceholder(address) ? logistics.pickupAddress(body) || address : address;
+  }
   function parse(body, rules, allowFallback) {
     body = normalize(body);
     if (!body || body.length > 4096 || /验证码|动态密码|登录密码|支付密码/.test(body)) return null;
@@ -99,11 +103,14 @@ var PickCodeCore = (function () {
       var company = extract(body, r.rules.express, false);
       if (!company) { var companyMatch = /(?:您的?|的)(中通快递|中通|圆通速递|圆通|申通快递|申通|韵达快递|韵达|极兔速递|极兔|顺丰速运|顺丰|邮政|京东)/.exec(body); company = companyMatch ? companyMatch[1] : signature; }
       var count = /(?:有|共)(\d+)个包裹/.exec(body);
-      return { kind: r.kind, code: code, express: company, address: extract(body, r.rules.address, false), ruleId: r.id, packageCount: count ? Number(count[1]) : 1 };
+      return { kind: r.kind, code: code, express: company, address: preferredSmsAddress(body, extract(body, r.rules.address, false)), ruleId: r.id, packageCount: count ? Number(count[1]) : 1 };
     }
     // Conservative no-code arrival/reminder fallback; address and waybill digits are not codes.
     var fallbackKind = /未取|催取|超\d+天/.test(body) ? 'reminder' : 'arrival';
-    if (allowFallback !== false && sorted.some(function(r){return r.id==='builtin-'+fallbackKind;}) && /快递|速递|驿站|包裹|快递柜/.test(body) && /已到|到达|未取|待取/.test(body)) return { kind: fallbackKind, code: '', express: signature, address: '', ruleId: 'arrival-fallback', packageCount: 1 };
+    if (allowFallback !== false && sorted.some(function(r){return r.id==='builtin-'+fallbackKind;}) && /快递|速递|驿站|包裹|快递柜/.test(body)) {
+      var address = logistics.pickupAddress(body);
+      if (address || /已到|到达|未取|待取/.test(body)) return { kind: fallbackKind, code: '', express: signature, address: address, ruleId: 'arrival-fallback', packageCount: 1 };
+    }
     return null;
   }
   function validateCandidate(candidate, sample, expectedCode) {
@@ -118,12 +125,13 @@ var PickCodeCore = (function () {
   }
   function initial() { return { version: 1, sequence: 0, items: [], sources: [], rules: builtins(), settings: { autoScan: false, widgetPrivacy: false, stationEnhancement: false }, lastScanAt: 0, summary: { added: 0, reminders: 0, ignored: 0 }, migrated: false }; }
   function byId(list, id) {
-    var index=snapshotIndex&&(list===snapshotIndex.state.orders?snapshotIndex.orders:list===snapshotIndex.state.shipments?snapshotIndex.shipments:null);
-    return index&&typeof id==='string'?index[id]:list.filter(function (x) { return x.id === id; })[0];
+    var active=snapshotIndex||matchingIndex,index=active&&(list===active.state.orders?active.orders:list===active.state.shipments?active.shipments:list===active.state.sources?active.sources:null);
+    if(index&&typeof id==='string')return index[id];
+    for(var i=0;i<list.length;i++)if(list[i].id===id)return list[i];
   }
+  function entityIds(list) { var result=Object.create(null);list.forEach(function(x){if(typeof x.id==='string'&&!result[x.id])result[x.id]=x;});return result; }
   function snapshotLookups(state) {
-    function ids(list){var result=Object.create(null);list.forEach(function(x){if(typeof x.id==='string'&&!result[x.id])result[x.id]=x;});return result;}
-    var index={state:state,orders:ids(state.orders),shipments:ids(state.shipments),groups:Object.create(null),codes:Object.create(null)};
+    var index={state:state,orders:entityIds(state.orders),shipments:entityIds(state.shipments),sources:entityIds(state.sources),groups:Object.create(null),codes:Object.create(null)};
     state.items.forEach(function(item){if(!item.mergedInto)item.members.forEach(function(member){if(!member.closedCycleId&&typeof member.shipmentId==='string'&&!index.groups[member.shipmentId])index.groups[member.shipmentId]=item;});});
     return index;
   }
@@ -135,7 +143,12 @@ var PickCodeCore = (function () {
       return s.split('').map(function(c){return digits[c];}).join('');
     });
   }
-  function stationKey(value) { return locationNumbers(normalize(text(value,200))).replace(/[\s，,。()（）]/g,''); }
+  function stationWidth(value,limit) {
+    var bounded=text(value,limit);
+    if(typeof bounded.normalize==='function')bounded=bounded.normalize('NFKC');
+    return normalize(bounded.replace(/[！-～]/g,function(character){return String.fromCharCode(character.charCodeAt(0)-65248);})).slice(0,limit);
+  }
+  function stationKey(value) { return locationNumbers(stationWidth(value,200)).replace(/[\s，,。()（）]/g,''); }
   function carrierKey(value) { return text(value,100).replace(/速递|快递|速运|物流/g,'').replace(/YTO|圆通速递/ig,'圆通').replace(/ZTO/ig,'中通').replace(/STO/ig,'申通').replace(/JT/ig,'极兔').replace(/SF/ig,'顺丰').replace(/JD/ig,'京东'); }
   function sourceWaybill(body) { var m=/(?:JT|YT|SF|JD|ZTO|STO)\d{8,}|(?:运单号|快递单号|单号)\s*[:：]?\s*([A-Za-z0-9]{10,30})/i.exec(body); return m ? (m[1]||m[0]).toUpperCase() : ''; }
   function samePlace(state,a,b) { return stationMatch(state,a,b)==='same'; }
@@ -149,29 +162,33 @@ var PickCodeCore = (function () {
   }
   function locationConflict(a,b) { return ['cabinet','gate','card','building'].some(function(key){return a[key]&&b[key]&&a[key]!==b[key];}); }
   function recognizeStation(state,value) {
-    var cacheKey='$'+text(value,200);if(stationRecognitionCache[cacheKey])return stationRecognitionCache[cacheKey];
+    var cacheKey='$'+text(value,400);if(stationRecognitionCache[cacheKey])return stationRecognitionCache[cacheKey];
     var key=matchStationKey(value),found=[],location=stationLocation(value);
     if(key)(state.stationRules||[]).forEach(function(rule){
       if(!rule.enabled)return;
       var names=[{name:rule.name,subLocation:''}].concat(rule.aliases||[]),matching=names.filter(function(alias){return matchStationKey(alias.name)===key;});
       if(matching.length){var alias=matching[0],extra=stationLocation(alias.subLocation);found.push({id:rule.id,name:rule.name,region:rule.region,subLocation:alias.subLocation||'',ruleSubLocation:alias.subLocation||'',location:{cabinet:location.cabinet||extra.cabinet,gate:location.gate||extra.gate,card:location.card||extra.card,building:location.building||extra.building}});}
     });
-    var result=found.length===1?found[0]:{id:'',name:'',region:'',subLocation:'',location:location};
-    result.key=key;result.ambiguous=found.length>1;
+    var cabinetStation=!found.length&&/\d{1,4}号柜$/.test(key)?logistics.catalogStation(text(value,200),state.stationRules):null;
+    var result=found.length===1?found[0]:{id:cabinetStation&&cabinetStation.id||'',name:cabinetStation&&cabinetStation.name||'',region:'',subLocation:'',location:location};
+    result.key=key;result.ambiguous=found.length>1||!!(cabinetStation&&cabinetStation.ambiguous);
     result.subLocation=result.subLocation.replace(/[0-9０-９零〇一二两三四五六七八九十]+\s*卡/g,'').replace(/\s+/g,' ').trim()||[location.gate,location.building?location.building+'栋':'',location.cabinet?location.cabinet+'号柜':''].filter(Boolean).join(' ');
+    var cabinet=cabinetDisplay([value,result.ruleSubLocation]);result.pickupCabinet=cabinet.pickupCabinet;result.pickupCabinetConflict=cabinet.pickupCabinetConflict;
     stationRecognitionCache[cacheKey]=result;return result;
   }
   function stationMatch(state,a,b) {
     var x=recognizeStation(state,a),y=recognizeStation(state,b);
-    if(locationConflict(x.location,y.location))return 'different';
-    var left=cabinetDisplay([a,x.ruleSubLocation]),right=cabinetDisplay([b,y.ruleSubLocation]);
-    if(left.pickupCabinetConflict||right.pickupCabinetConflict||left.pickupCabinet&&right.pickupCabinet&&left.pickupCabinet!==right.pickupCabinet)return 'different';
-    if(x.ambiguous||y.ambiguous)return 'review';
-    if(x.id&&y.id)return x.id===y.id?'same':'different';
-    return !x.key||!y.key?'unknown':x.key===y.key?'same':'different';
+    var key='$'+text(b,400),matches=x.matches||(x.matches={});if(matches[key])return matches[key];
+    var left=x,right=y;
+    var result;
+    if(locationConflict(x.location,y.location)||left.pickupCabinetConflict||right.pickupCabinetConflict||left.pickupCabinet&&right.pickupCabinet&&left.pickupCabinet!==right.pickupCabinet)result='different';
+    else if(x.ambiguous||y.ambiguous)result='review';
+    else if(x.id&&y.id)result=x.id===y.id?'same':'different';
+    else result=!x.key||!y.key?'unknown':x.key===y.key?'same':'different';
+    matches[key]=result;return result;
   }
   function cabinetLocations(value) {
-    var normalized=normalize(text(value,400)),found=[],match,pattern=/((?:[A-Za-z]{1,3}区|[0-9]{1,2}区)?(?:[A-Za-z]{1,3}|[0-9]{1,4}|[零〇一二两三四五六七八九十]{1,3}))\s*号?\s*(?:快递柜|自提柜|柜)/g;
+    var normalized=stationWidth(value,400),found=[],match,pattern=/((?:[A-Za-z]{1,3}区|[0-9]{1,2}区)?(?:[A-Za-z]{1,3}|[0-9]{1,4}|[零〇一二两三四五六七八九十]{1,3}))\s*号?\s*(?:快递柜|自提柜|柜)/g;
     while((match=pattern.exec(normalized))){
       if(match.index&&/[A-Za-z0-9]/.test(normalized.charAt(match.index-1)))continue;
       var identifier=match[1].replace(/\s/g,'').toUpperCase(),label=/^[A-Z]{1,3}$/.test(identifier)?identifier+'柜':locationNumbers(identifier+'号柜');
@@ -184,8 +201,8 @@ var PickCodeCore = (function () {
     return {pickupCabinet:found.length===1?found[0]:'',pickupCabinetConflict:found.length>1};
   }
   function publicStation(state,value) {
-    var r=recognizeStation(state,value),cabinet=cabinetDisplay([value,r.ruleSubLocation||'']);
-    return {stationCanonical:r.name,stationCanonicalId:r.id,stationSubLocation:r.subLocation,stationDisplayName:r.name||text(value,200),pickupCabinet:cabinet.pickupCabinet,pickupCabinetConflict:cabinet.pickupCabinetConflict};
+    var r=recognizeStation(state,value);
+    return {stationCanonical:r.name,stationCanonicalId:r.id,stationSubLocation:r.subLocation,stationDisplayName:r.name||text(value,200),pickupCabinet:r.pickupCabinet,pickupCabinetConflict:r.pickupCabinetConflict};
   }
   function stationReviewRelated(a,b) {
     if(locationConflict(stationLocation(a),stationLocation(b)))return false;
@@ -214,7 +231,14 @@ var PickCodeCore = (function () {
     return logistics.validateRules(values.map(function(value){var rule=clone(value);rule.enabled=false;rule.sample='';rule.expectedStation='';return rule;}))
       .map(function(rule,index){rule.enabled=enabled[index];return rule;});
   }
-  function sourceLinks(state,source) { return unique(state.pickupBindings.filter(function(b){var ship=byId(state.shipments,b.shipmentId);return b.sourceId===source.id&&ship&&ship.pickupCycle&&b.cycleId===ship.pickupCycle.id&&(b.status==='confirmed'||b.status==='review_required');}).map(function(b){return b.shipmentId;})); }
+  function sourceLinks(state,source) { return unique(state.pickupBindings.filter(function(b){if(b.sourceId!==source.id)return false;var ship=byId(state.shipments,b.shipmentId);return ship&&ship.pickupCycle&&b.cycleId===ship.pickupCycle.id&&(b.status==='confirmed'||b.status==='review_required');}).map(function(b){return b.shipmentId;})); }
+  function otherPickupSource(state,shipment,source,establishedOnly) {
+    return state.pickupBindings.some(function(binding){
+      if(binding.shipmentId!==shipment.id||!shipment.pickupCycle||binding.cycleId!==shipment.pickupCycle.id||['confirmed','review_required'].indexOf(binding.status)<0)return false;
+      var owner=sourceFor(state,binding.sourceId);
+      return owner&&owner!==source&&!owner.ignored&&!owner.deleted&&(!establishedOnly||owner.manualLinked||!/时间/.test(owner.matchBasis||''));
+    });
+  }
   function ensurePickupCycle(state,ship) {
     if(!ship.pickupCycle)ship.pickupCycle={id:newId(state,'cycle-'),startedAt:ship.arrivalAt||ship.smsArrivalAt||0,status:'active',evidenceKey:'legacy'};
     ship.pickupCycleHistory=ship.pickupCycleHistory||[];
@@ -251,7 +275,7 @@ var PickCodeCore = (function () {
     state.pickupBindingsVersion=1;
     state.sources.forEach(function(source){projectSourceBindings(state,source);});
   }
-  function sourceItem(state,source) { return state.items.filter(function(i){return !i.mergedInto&&!i.deleted&&i.sourceIds.indexOf(source.id)>=0;})[0]; }
+  function sourceItem(state,source) { for(var n=0;n<state.items.length;n++){var i=state.items[n];if(!i.mergedInto&&!i.deleted&&i.sourceIds.indexOf(source.id)>=0)return i;} }
   function sourceParsed(state,source) { var p=source.parsed||parse(source.body,state.rules);return p||{}; }
   function rawSourceStation(state,source) {
     var parsed=sourceParsed(state,source);if(parsed.address)return parsed.address;
@@ -302,7 +326,14 @@ var PickCodeCore = (function () {
     return null;
   }
   function stationFragment(value) {
-    var fragment=text(value,400).replace(/https?:\/\/\S+|www\.\S+/ig,'').replace(/(?:取件码|取货码|提货码|运单号|订单号|快递单号|手机号|电话|联系)\s*(?:为|是)?\s*[:：]?\s*[A-Za-z0-9*+\- ]+/g,'')
+    var address=stationWidth(value,400).trim(), wrapped=/^(?:【([^【】]+)】|\[([^\[\]]+)\])$/.exec(address);
+    // A complete address can be wrapped. Embedded sender labels still go through redaction.
+    if(wrapped){
+      address=(wrapped[1]||wrapped[2]).trim();
+      var withoutLocations=address.replace(/[A-Za-z0-9-]+(?=\s*(?:号|卡|栋|幢|快递柜|自提柜|柜))/g,'');
+      if(logistics.pickupAddressPlaceholder(address)||/\d{4,}/.test(address)||(withoutLocations.match(/[A-Za-z0-9-]+/g)||[]).some(validCode))return '';
+    }
+    var fragment=address.replace(/https?:\/\/\S+|www\.\S+/ig,'').replace(/(?:取件码|取货码|提货码|运单号|订单号|快递单号|手机号|电话|联系)\s*(?:为|是)?\s*[:：]?\s*[A-Za-z0-9*+\- ]+/g,'')
       .replace(/(?:JT|YT|SF|JD|ZTO|STO)\d{8,}|[A-Za-z]*\d{9,}[A-Za-z0-9]*|\d{3,}(?:-\d+)+/ig,'')
       .replace(/[^，,。；;！!]*?(?:先生|女士|同学|收件人|收货人)[:：]?/g,'').replace(/【[^】]*】|\[[^\]]*\]/g,'').trim();
     fragment=fragment.split(/(?:请凭|凭取|取件码|取货码|提货码|联系电话|客服电话|请及时|请尽快|取件时间|营业时间)/)[0].trim();
@@ -325,7 +356,7 @@ var PickCodeCore = (function () {
   }
   function sourceStationConflict(state,source) {
     // Reuse current recommendation windows; a known SMS alias can still need review against an unknown platform station.
-    if(sourceRecommendations(state,source).some(function(candidate){return candidate.decisionReason==='station_unconfirmed';}))return true;
+    if(sourceRecommendations(state,source).matches.some(function(candidate){return candidate.decisionReason==='station_unconfirmed';}))return true;
     var parsed=sourceParsed(state,source),times=sourceTimes(source);
     return state.shipments.some(function(shipment){return !matchLinkReason(state,shipment,source,true)&&stationMatch(state,sourceStation(state,source),shipment.station)==='different'&&
       (closeArrival(shipment,times.sent||times.received)||!!times.sent&&closeArrival(shipment,times.received)||parsed.code&&shipment.pickupCode===parsed.code&&near(source.date,shipment.arrivalAt));});
@@ -487,7 +518,11 @@ var PickCodeCore = (function () {
     summary.corrections=state.correctionEvents.filter(function(e){return !e.binding||e.binding===feedbackBinding(state);}).slice().reverse().map(function(e){var linked=summary.items.filter(function(r){return r.correctionId===e.id||(e.feedback||[]).some(function(ref){return ref.id===r.id;});}).map(function(r){var value=clone(r),ref=(e.feedback||[]).filter(function(ref){return ref.id===r.id;})[0];if(ref&&ref.revision<r.revision&&r.status!=='withdrawn'&&r.status!=='queued')value.status='superseded';return value;});return {id:e.id,kind:e.kind,originalStation:e.originalStation,stationName:e.stationName,changedAt:e.changedAt,submission:e.submission,items:linked};});
     return summary;
   }
-  function recognizedCarrier(value) { var m=/(中通|圆通|申通|韵达|极兔|顺丰|邮政|京东)/.exec(carrierKey(value));return m?m[1]:''; }
+  function recognizedCarrier(value) {
+    var key=text(value,100),cached=carrierRecognitionCache[key];if(cached!==undefined)return cached;
+    var m=/(中通|圆通|申通|韵达|极兔|顺丰|邮政|京东)/.exec(carrierKey(key));
+    return carrierRecognitionCache[key]=m?m[1]:'';
+  }
   function recognitionEnabled(state) { return state.online.bound&&capability(state,'recognition_workflow_v1'); }
   function recognitionRows(state) { var binding=feedbackBinding(state);return binding?state.recognitionIssues.items.filter(function(row){return row.binding===binding;}):[]; }
   function recognitionRowActive(state,row) {
@@ -591,13 +626,14 @@ var PickCodeCore = (function () {
   function matchLinkReason(state,shipment,source,ignoreOccupied) {
     if(!boundShipment(state,shipment))return '包裹不在当前授权范围';
     if(packageHidden(state,shipment))return '包裹已隐藏或删除';
+    if(shipment.waybillVerification==='unverified')return '运单待核实';
     if(shipmentArchived(state,shipment))return '包裹已归档到过期订单，可恢复后匹配';
     if(!text(shipment.waybillNo,60).trim())return '暂无有效运单号，请先刷新物流';
     var disposition=shipmentDisposition(shipment);if(disposition&&['returning','returned'].indexOf(disposition.kind)>=0)return '包裹已进入退货流程';
     var own=source&&sourceLinks(state,source).indexOf(shipment.id)>=0;
     if(shipment.picked&&!own)return '包裹已领取';
     if(deliveredWithoutPickup(state,shipment))return '包裹已送达，无需取件码';
-    if(!ignoreOccupied&&state.sources.some(function(s){return s!==source&&!s.ignored&&!s.deleted&&sourceLinks(state,s).indexOf(shipment.id)>=0;}))return '包裹已关联其他取件短信';
+    if(!ignoreOccupied&&otherPickupSource(state,shipment,source,false))return '包裹已关联其他取件短信';
     return '';
   }
   function sourceTimes(source) {
@@ -616,7 +652,7 @@ var PickCodeCore = (function () {
     var delta=arrivalDelta(shipment,date);return delta!==null&&delta<=60000;
   }
   function sameSubLocation(state,a,b) {
-    var x=recognizeStation(state,a),y=recognizeStation(state,b),left=cabinetDisplay([a,x.ruleSubLocation]),right=cabinetDisplay([b,y.ruleSubLocation]);
+    var x=recognizeStation(state,a),y=recognizeStation(state,b),left=x,right=y;
     return !!(left.pickupCabinet&&left.pickupCabinet===right.pickupCabinet||x.ruleSubLocation&&y.ruleSubLocation&&stationKey(x.ruleSubLocation)===stationKey(y.ruleSubLocation));
   }
   function timeMatch(state,source,shipment) {
@@ -635,14 +671,16 @@ var PickCodeCore = (function () {
       evidence:evidence,autoEligible:eligible,decisionReason:decision,timeBasis:primary&&times.sent?'sent':'received',arrivalPrecision:shipment.arrivalAtPrecision,reason:reason};
   }
   function sourceRecommendations(state,source) {
-    var strong=sourceCandidates(state,source),times=sourceTimes(source),parsed=sourceParsed(state,source),result=[];
-    if(parsed.kind!=='pickup')return result;
+    var strong=sourceCandidates(state,source),times=sourceTimes(source),parsed=sourceParsed(state,source),result=[],conflicts=[];
     var code=validCode(parsed.code)?parsed.code:'',wb=sourceWaybill(source.body);
     state.shipments.forEach(function(shipment){
       var arrivalKnown=trustedArrival(shipment),delta=arrivalKnown?Math.abs(shipment.arrivalAt-(times.sent||times.received)):null,withinRecommendationWindow=!arrivalKnown||delta<=48*60*60*1000;
       var platformCode=supportedShipmentPlatform(state,shipment)&&validCode(shipment.pickupCode),sameCode=!!code&&platformCode&&shipment.pickupCode===code,waybillMatch=!!wb&&shipment.waybillNo.toUpperCase()===wb;
       var linkReason=matchLinkReason(state,shipment,source);
       if(linkReason&&!(sameCode&&linkReason==='包裹已关联其他取件短信'))return;
+      var conflict=matchConflict(state,source,shipment);
+      if(!linkReason&&!source.ignored&&!source.deleted&&conflict)conflicts.push({shipmentId:shipment.id,reason:conflict});
+      if(parsed.kind!=='pickup')return;
       if(sameCode){
         var codeConflict=codeEvidenceConflict(state,source,shipment);
         if(codeConflict){result.push({shipmentId:shipment.id,kind:'code_conflict',stationMatch:'conflict',deltaMs:delta,autoEligible:false,decisionReason:'code_conflict',conflictReasonCode:codeConflict.reasonCode,conflictReasonCodes:codeConflict.reasonCodes||[codeConflict.reasonCode],evidence:['pickup_code'],reason:codeConflict.reason});return;}
@@ -653,7 +691,6 @@ var PickCodeCore = (function () {
       if(code&&platformCode&&(waybillMatch||sourceLinks(state,source).indexOf(shipment.id)>=0||delta!==null&&delta<=1800000&&stationMatch(state,sourceStation(state,source),shipment.station)==='same')){
         result.push({shipmentId:shipment.id,kind:'code_conflict',stationMatch:'conflict',deltaMs:delta,autoEligible:false,decisionReason:'code_conflict',conflictReasonCode:'code_mismatch',evidence:waybillMatch?['pickup_code','waybill']:['pickup_code'],reason:'短信与平台取件码不同，需核对'});return;
       }
-      var conflict=matchConflict(state,source,shipment);
       if(conflict){if(withinRecommendationWindow&&(conflict==='短信取件站点存在规则歧义，请后台核对'||conflict==='短信取件站点与该包裹不同'&&stationReviewRelated(sourceStation(state,source),shipment.station)))result.push({shipmentId:shipment.id,kind:'station',stationMatch:'review',deltaMs:delta,autoEligible:false,decisionReason:'station_unconfirmed',evidence:[],reason:conflict==='短信取件站点存在规则歧义，请后台核对'?'站点规则存在歧义，需后台核对':'站点名称相近，需后台核对'});return;}
       var match=timeMatch(state,source,shipment),known=strong.some(function(s){return s.id===shipment.id;});
       if(known)match={shipmentId:shipment.id,kind:sourceWaybill(source.body)?'waybill':'code',stationMatch:stationMatch(state,sourceStation(state,source),shipment.station),deltaMs:shipment.arrivalAt?Math.abs(shipment.arrivalAt-(times.sent||times.received)):0,reason:sourceWaybill(source.body)?'运单号一致':'取件码与站点一致'};
@@ -661,7 +698,7 @@ var PickCodeCore = (function () {
       if(match)result.push(match);
     });
     var ranks={code_conflict:0,waybill:1,code:2,time_station:3,time:4,station:5};
-    return result.sort(function(a,b){return ranks[a.kind]-ranks[b.kind]||(a.deltaMs==null?Infinity:a.deltaMs)-(b.deltaMs==null?Infinity:b.deltaMs);});
+    return {matches:result.sort(function(a,b){return ranks[a.kind]-ranks[b.kind]||(a.deltaMs==null?Infinity:a.deltaMs)-(b.deltaMs==null?Infinity:b.deltaMs);}),conflicts:conflicts};
   }
   function groupNeedsMatchReview(state,item) {return liveSources(state,item).some(function(s){return !!s.matchNeedsReview;});}
   function near(a,b) { return a>0 && b>0 && Math.abs(a-b)<=48*60*60*1000; }
@@ -773,11 +810,38 @@ var PickCodeCore = (function () {
     var restored=!!(anchor&&order.archiveRestoredAnchor===anchor&&timestamp(order.archiveRestoredAt));
     return {version:1,archived:expired&&!restored,anchorDate:anchor,anchorSource:source,archivedAt:anchor?dateOnly(anchor)+31*86400000:0,restoredAt:restored?timestamp(order.archiveRestoredAt):0};
   }
-  function shipmentArchived(state,ship) {var order=byId(state.orders,ship.orderId);return !!(order&&orderRetention(order,Date.now()).archived);}
+  function shipmentArchived(state,ship) {
+    var order=byId(state.orders,ship.orderId),now=Date.now();if(!order)return false;
+    if(matchingIndex&&matchingIndex.state===state){
+      var day=Math.floor((now+8*3600000)/86400000),cached=matchingIndex.retention[order.id];
+      if(cached&&cached.order===order&&cached.day===day)return cached.archived;
+      var archived=orderRetention(order,now).archived;matchingIndex.retention[order.id]={order:order,day:day,archived:archived};return archived;
+    }
+    return !!orderRetention(order,now).archived;
+  }
   function expiredReceived(state,ship) {var d=shipmentDisposition(ship);return shipmentArchived(state,ship)&&shipmentStatus(state,ship)==='signed'&&!(d&&['returning','returned'].indexOf(d.kind)>=0);}
   function boundOrder(state,o) { return !!(o&&o.source==='online'&&boundRecord(state,o)); }
   function boundShipment(state,s) { return !!(s&&boundRecord(state,s)&&boundOrder(state,byId(state.orders,s.orderId))); }
   function capability(state,name) { return (state.online.capabilities||[]).indexOf(name)>=0; }
+  function refreshSavedSmsAddresses(state) {
+    if (state.pickupAddressVersion === 1) return;
+    var corrected = Object.create(null);
+    state.sources.forEach(function(source) {
+      if (!source.parsed || source.deleted || source.ignored) return;
+      var previous = source.parsed.address || '';
+      var address = preferredSmsAddress(source.body, previous);
+      if (address && address !== previous) {
+        source.parsed.address = address;
+        corrected[source.id] = { previous: previous || '未知地址', address: address };
+      }
+    });
+    state.items.forEach(function(item) {
+      if (item.deleted || item.isManual || item.protected || item.stationCorrection) return;
+      var change = corrected[item.sourceId];
+      if (change && item.address === change.previous) item.address = change.address;
+    });
+    state.pickupAddressVersion = 1;
+  }
   function extendState(state) {
     state.orders=state.orders||[]; state.shipments=state.shipments||[]; state.operations=state.operations||[];
     // An old queued operation may already have reached the server. Never add wire fields on retry.
@@ -820,7 +884,7 @@ var PickCodeCore = (function () {
   function activeMembers(state,i) { return i.members.filter(function(m){var s=byId(state.shipments,m.shipmentId);return !m.closedCycleId&&(!s||!packageHidden(state,s)&&!shipmentArchived(state,s));}); }
   function groupForShipment(state,id) {
     if(snapshotIndex&&snapshotIndex.state===state&&typeof id==='string')return snapshotIndex.groups[id];
-    return state.items.filter(function(i){return !i.mergedInto&&i.members.some(function(m){return !m.closedCycleId&&m.shipmentId===id;});})[0];
+    for(var n=0;n<state.items.length;n++){var i=state.items[n];if(!i.mergedInto&&i.members.some(function(m){return !m.closedCycleId&&m.shipmentId===id;}))return i;}
   }
   function liveSources(state,i) { return i.sourceIds.map(function(id){return sourceFor(state,id);}).filter(function(s){return s&&!s.deleted&&!s.ignored;}); }
   function recordCode(i,code,type,date,sourceId) {
@@ -856,7 +920,7 @@ var PickCodeCore = (function () {
   }
   function queueOperation(state,s,action) {
     if(!boundShipment(state,s))return;
-    var op={id:state.clientId+'-'+newId(state,'op-'),shipmentId:s.remoteId,action:action,occurredAt:Date.now(),serviceKey:s.serviceKey,deviceId:state.online.deviceId};
+    var op={id:state.clientId+'-'+newId(state,'op-'),shipmentId:s.remoteCanonicalId||s.remoteId,action:action,occurredAt:Date.now(),serviceKey:s.serviceKey,deviceId:state.online.deviceId};
     if(action==='pick'){op.pickedAt=timestamp(s.pickedAt);op.wirePickedAt=capability(state,'pickup_confirmed_at_v1');}
     if(['pick','restore','resumeAutoPickup'].indexOf(action)>=0){op.localCycleId=ensurePickupCycle(state,s).id;if(capability(state,'pickup_cycles_v1')&&s.pickupCycle.remoteId)op.pickupCycleId=s.pickupCycle.remoteId;}
     state.operations.push(op);
@@ -914,6 +978,8 @@ var PickCodeCore = (function () {
     if(!next)return false;
     var pending=state.operations.filter(function(op){
       if(op.status==='cycle_closed'||op.shipmentId!==s.remoteId&&(s.remoteAliases||[]).indexOf(op.shipmentId)<0||op.serviceKey!==s.serviceKey||op.deviceId!==state.online.deviceId||['pick','restore','resumeAutoPickup'].indexOf(op.action)<0)return false;
+      var shared=(s.remoteCycleBridges||[]).some(function(bridge){return bridge.sharedWaybill&&bridge.sourceShipmentId===op.shipmentId;});
+      if(shared&&(op.action!=='pick'||next.manualOverride==='picked'||next.autoPicked&&!next.manualOverride))return false;
       if(op.localCycleId&&s.pickupCycle&&op.localCycleId!==s.pickupCycle.id)return false;
       if(!input.pickupCycle)return true;
       var sourceCycle=op.pickupCycleId||s.pickupCycle&&s.pickupCycle.remoteId;
@@ -922,6 +988,7 @@ var PickCodeCore = (function () {
     if(pending.length){
       var latest=pending[pending.length-1];
       next.manualOverride=latest.action==='pick'?'picked':latest.action==='restore'?'pending':'';
+      if(latest.action==='pick'){s.picked=true;s.manualPicked=true;}
       s.pickupManualAt=latest.occurredAt;s.pickupManualOperation=latest.deviceId+':'+latest.id;s.pickupManualAction=latest.action;s.pickupManualPickedAtSent=latest.wirePickedAt===true;
       if(latest.action==='pick'&&latest.pickedAt!==undefined){savePickupTime(s,{at:timestamp(latest.pickedAt),source:'user_confirmed',precision:'second'});s.pickupConfirmedAt=timestamp(latest.pickedAt);s.pickedAtCycleId=ensurePickupCycle(state,s).id;}
       else if(latest.action!=='pick'){clearPickupTime(s);s.pickupConfirmedAt=0;if(latest.action==='resumeAutoPickup')savePickupTime(s,{at:0,source:'unknown',precision:'unknown'});}
@@ -1027,14 +1094,14 @@ var PickCodeCore = (function () {
     if(p.kind!=='pickup')return exact;
     var code=validCode(p.code)?p.code:'';
     var coded=code?state.shipments.filter(function(x){
-      return supportedShipmentPlatform(state,x)&&boundShipment(state,x)&&!packageHidden(state,x)&&x.pickupCode===code&&!matchLinkReason(state,x,s);
+      return x.pickupCode===code&&supportedShipmentPlatform(state,x)&&boundShipment(state,x)&&!packageHidden(state,x)&&!matchLinkReason(state,x,s);
     }):[];
     if(coded.length){
       var sameWaybill=wb?coded.filter(function(x){return x.waybillNo.toUpperCase()===wb;}):[];
       return sameWaybill.length?sameWaybill:coded;
     }
     if(wb)return exact.filter(function(x){return !supportedShipmentPlatform(state,x)||!matchLinkReason(state,x,s)&&(!code||!validCode(x.pickupCode)||x.pickupCode===code);});
-    return state.shipments.filter(function(x){return !supportedShipmentPlatform(state,x)&&boundShipment(state,x)&&!packageHidden(state,x)&&x.pickupCode===p.code&&automaticPlaceMatch(state,x.station,sourceStation(state,s),sourceItem(state,s),x,s)&&near(x.arrivalAt,s.date);});
+    return state.shipments.filter(function(x){return x.pickupCode===p.code&&!supportedShipmentPlatform(state,x)&&boundShipment(state,x)&&!packageHidden(state,x)&&automaticPlaceMatch(state,x.station,sourceStation(state,s),sourceItem(state,s),x,s)&&near(x.arrivalAt,s.date);});
   }
   function mergeSharedPickupGroups(state) {
     var groups=[];
@@ -1057,6 +1124,9 @@ var PickCodeCore = (function () {
     });
   }
   function reconcileOnline(state) {
+    // Reconciliation changes fields and pickup groups, never order/shipment/source identities.
+    var previousIndex=matchingIndex;matchingIndex={state:state,orders:entityIds(state.orders),shipments:entityIds(state.shipments),sources:entityIds(state.sources),retention:Object.create(null)};
+    try {
     state.shipments.forEach(function(s){
       if(!s.arrivalAt||!validCode(s.pickupCode))return;
       var i=groupForShipment(state,s.id);
@@ -1110,7 +1180,7 @@ var PickCodeCore = (function () {
       if(!links.length&&sourceCandidates(state,source).length)return;
       var matches=[];
       state.shipments.forEach(function(shipment){
-        if(state.sources.some(function(other){return other!==source&&!other.ignored&&!other.deleted&&sourceLinks(state,other).indexOf(shipment.id)>=0&&(other.manualLinked||!/时间/.test(other.matchBasis||''));}))return;
+        if(otherPickupSource(state,shipment,source,true))return;
         var match=timeMatch(state,source,shipment);if(match){matches.push(match);(reverse[shipment.id]||(reverse[shipment.id]=[])).push(source.id);}
       });
       graph.push({source:source,matches:matches,count:Number(p.packageCount)||1});
@@ -1128,17 +1198,16 @@ var PickCodeCore = (function () {
       source.timeMatchCandidates=matches;
     });
     state.sources.forEach(function(source){
-      source.matchCandidates=sourceRecommendations(state,source);
+      var recommendations=sourceRecommendations(state,source);source.matchCandidates=recommendations.matches;source.matchConflicts=recommendations.conflicts;
       (source.timeMatchCandidates||[]).forEach(function(match){var index=-1;source.matchCandidates.some(function(m,i){if(m.shipmentId!==match.shipmentId)return false;index=i;return true;});if(index<0)source.matchCandidates.push(match);else source.matchCandidates[index]=match;});
       delete source.timeMatchCandidates;
       source.candidateShipmentIds=source.matchCandidates.map(function(m){return m.shipmentId;});
-      source.matchConflicts=[];
-      if(!source.ignored&&!source.deleted)state.shipments.forEach(function(shipment){if(!matchLinkReason(state,shipment,source)){var reason=matchConflict(state,source,shipment);if(reason)source.matchConflicts.push({shipmentId:shipment.id,reason:reason});}});
     });
     state.items.forEach(function(i){
       i.members.forEach(function(m){var s=byId(state.shipments,m.shipmentId);if(m.independentPicked!==undefined)m.picked=!!m.independentPicked;else if(s)m.picked=!!s.picked;});
       var members=activeMembers(state,i);i.isPicked=members.length>0&&members.every(function(m){return m.picked;});
     });
+    } finally { matchingIndex=previousIndex; }
   }
   function publicCode(state,i) {
     var cached=snapshotIndex&&snapshotIndex.state===state&&snapshotIndex.codes[i.id];
@@ -1323,7 +1392,7 @@ var PickCodeCore = (function () {
       detailBindingKey:view?detailBinding(state):undefined,canLoadDetails:!!(view&&boundShipment(state,s)&&!packageHidden(state,s)),platformView:view?clone(view):undefined,deliveryMode:view?view.deliveryMode:undefined,courierPhones:view?clone(view.courierPhones):undefined,fieldQuality:view?clone(view.quality):undefined,evidenceKey:view?view.evidenceKey:undefined,detailState:view?(detailValid?'loaded':detail?'stale':'not_loaded'):undefined,
       orderDate:order?(dateOnly(order.dateOverride)||order.orderDate||0):0,orderDateSource:order?(order.dateOverride?'manual':order.orderDateSource||'unknown'):'unknown',orderDatePrecision:order?(order.dateOverride?'day':order.orderDatePrecision||'unknown'):'unknown',
       shippedAt:s.shippedAt||0,shippedAtSource:s.shippedAtSource||'unknown',shippedAtPrecision:s.shippedAtPrecision||'unknown',pickedAt:timing.at,pickedAtSource:timing.source,pickedAtPrecision:timing.precision,pickedAtCycleId:s.pickedAtCycleId||'',pickupManualAt:s.pickupManualAt||0,pickupManualAction:s.pickupManualAction||'',pickupManualOperation:s.pickupManualOperation||'',pickupConfirmedAt:s.pickupConfirmedAt,
-      canPick:boundShipment(state,s)&&!returning&&!archived,displayPickupCode:pickup?(pickup.conflicts.length?'':pickup.code):'',pickupConflict:!!(pickup&&pickup.conflicts.length),pickupId:pickup?pickup.id:'',needsPickupAssignment:!!(pickup&&pickup.needsPickupAssignment),
+      canPick:boundShipment(state,s)&&!returning&&!archived&&s.waybillVerification!=='unverified',waybillVerification:s.waybillVerification,displayPickupCode:pickup?(pickup.conflicts.length?'':pickup.code):'',pickupConflict:!!(pickup&&pickup.conflicts.length),pickupId:pickup?pickup.id:'',needsPickupAssignment:!!(pickup&&pickup.needsPickupAssignment),
       canLinkPickup:!linkReason,pickupLinkReason:linkReason,arrivalAtSource:arrival.arrivalAtSource,arrivalAtPrecision:arrival.arrivalAtPrecision,stationSource:s.stationSource||'unknown',
       logisticsEvents:events,logisticsState:detailValid?detail.logisticsState:s.logisticsState||'',logisticsError:s.logisticsError?'本次物流查询未成功，已保留历史轨迹':'',logisticsCheckedAt:s.logisticsCheckedAt||0,logisticsUpdatedAt:s.logisticsUpdatedAt||0,logisticsTruncated:detailValid?detail.logisticsTruncated:!!s.logisticsTruncated};
   }
@@ -1333,27 +1402,31 @@ var PickCodeCore = (function () {
     codes.forEach(function(i){var seen=Object.create(null);i.members.forEach(function(m){var key=m.orderId;if(typeof key!=='string')return;if(!seen[key]){(pickupsByOrder[key]||(pickupsByOrder[key]=[])).push(i.id);seen[key]=true;}if(!m.picked)waitingByOrder[key]=true;});});
     return state.orders.map(function(o){
       var indexed=typeof o.id==='string',ships=indexed?shipsByOrder[o.id]||[]:state.shipments.filter(function(s){return s.orderId===o.id;});
-      var active=ships.filter(function(s){return !packageHidden(state,s);});
+      var active=ships.filter(function(s){return !packageHidden(state,s)&&s.waybillVerification!=='unverified';});
+      var shared=(o.sharedShipmentIds||[]).map(function(id){
+        return state.shipments.find(function(s){return s.serviceKey===o.serviceKey&&s.accountId===o.accountId&&(s.familyId||'')===(o.familyId||'')&&s.remoteCanonicalId===id;});
+      }).filter(function(s){return s&&boundOrder(state,o)&&boundShipment(state,s)&&!packageHidden(state,s);});
       var pickupIds=indexed?pickupsByOrder[o.id]||[]:codes.filter(function(i){return i.members.some(function(m){return m.orderId===o.id;});}).map(function(i){return i.id;});
       var waiting=indexed?!!waitingByOrder[o.id]:codes.some(function(i){return i.members.some(function(m){return m.orderId===o.id&&!m.picked;});});
       var unpicked=active.filter(function(s){return !s.picked&&!expiredReceived(state,s);});
       var status=waiting?'pending':active.length&&!unpicked.length?'picked':unpicked.some(function(s){return shipmentStatus(state,s)==='arrived'||(s.status==='unknown'&&s.smsArrivalAt);})?'awaiting_code':unpicked.some(function(s){return shipmentStatus(state,s)==='transit';})?'transit':unpicked.some(function(s){return shipmentStatus(state,s)==='signed';})?'signed':unpicked.some(function(s){return shipmentStatus(state,s)==='returning';})?'returning':unpicked.length&&unpicked.every(function(s){return shipmentStatus(state,s)==='returned';})?'returned':o.source==='manual'?'manual':'unknown';
        var retention=orderRetention(o,Date.now());
        return {id:o.id,source:o.source,familyId:o.familyId||'',familyName:o.familyName||'',platform:o.platform,platformOrderId:o.platformOrderId||'',title:o.title,imageUrl:productImageUrl(o.imageUrl),amount:o.amount,waybillNo:o.waybillNo||'',orderDate:dateOnly(o.dateOverride)||o.orderDate,orderDateSource:o.dateOverride?'manual':o.orderDateSource||(o.source==='manual'?'manual':o.orderDate?'legacy':'unknown'),orderDatePrecision:o.dateOverride?'day':o.orderDatePrecision||'unknown',orderDateOrigin:o.orderDateOrigin||'',dateCheckedAt:o.dateCheckedAt||0,firstSeenAt:o.firstSeenAt||0,tradeStatus:o.tradeStatus||'',status:status,orderStatus:o.orderStatus||'',refundStatus:o.refundStatus||'',archived:retention.archived,retention:retention,archiveRestoredAnchor:o.archiveRestoredAnchor||'',archiveRestoredAt:o.archiveRestoredAt||0,hidden:!!(o.hidden||o.deleted),checked:!!o.checked,shipments:ships.map(function(s){return publicShipment(state,s);}),pickupIds:pickupIds,
+        sharedShipmentIds:shared.map(function(s){return s.id;}),sharedShipmentOrderIds:unique(shared.map(function(s){return s.orderId;})),sharedShipmentPicked:shared.length>0&&shared.every(function(s){return s.picked;}),
         canRefresh:boundOrder(state,o)&&capability(state,'orderRefresh'),canEditDate:boundOrder(state,o)&&capability(state,'orderDateOverride'),dateOverride:o.dateOverride||null,platformOrderDate:o.orderDate||0,platformOrderDateSource:o.orderDateSource||'unknown',dateState:o.dateState||'',dateError:o.dateError?'平台未返回可用下单日期，可重试或手动修改':''};
     }).sort(function(a,b){return b.orderDate-a.orderDate;});
   }
   function currentOperations(state) {return state.operations.filter(function(op){
     if(op.status==='cycle_closed')return false;
     var orderAction=op.action==='setOrderDate'||op.action==='restoreExpiredOrder',owners=orderAction?state.orders:state.shipments,remoteId=orderAction?op.orderId:op.shipmentId;
-    return state.online.bound&&op.serviceKey===state.online.serviceKey&&op.deviceId===state.online.deviceId&&owners.some(function(o){return (o.remoteId===remoteId||!orderAction&&(o.remoteAliases||[]).indexOf(remoteId)>=0)&&o.serviceKey===op.serviceKey&&(orderAction?boundOrder(state,o):boundShipment(state,o));});
+    return state.online.bound&&op.serviceKey===state.online.serviceKey&&op.deviceId===state.online.deviceId&&owners.some(function(o){return (o.remoteId===remoteId||!orderAction&&(o.remoteAliases||[]).indexOf(remoteId)>=0)&&o.serviceKey===op.serviceKey&&(orderAction?boundOrder(state,o):boundShipment(state,o)&&!(op.action==='pick'&&o.waybillVerification==='unverified'));});
     }).map(function(op){if(op.action==='setOrderDate')return {id:op.id,orderId:op.orderId,action:op.action,date:op.date,occurredAt:op.occurredAt};if(op.action==='restoreExpiredOrder')return {id:op.id,orderId:op.orderId,action:op.action,anchorDate:op.anchorDate,occurredAt:op.occurredAt};var value={id:op.id,shipmentId:op.shipmentId,action:op.action,occurredAt:op.occurredAt};if(op.pickupCycleId)value.pickupCycleId=op.pickupCycleId;if(op.action==='pick'&&op.pickedAt!==undefined&&op.wirePickedAt===true)value.pickedAt=op.pickedAt;return value;});}
   function clearPickupCycle(state,shipment,evidence,completion) {
     var previous=clone(ensurePickupCycle(state,shipment));previous.status='closed';previous.closedAt=evidence.time;previous.closeReason='logistics_reroute';previous.completion=clone(completion||shipment.pickupCompletion||{picked:!!shipment.picked,manualPicked:shipment.manualPicked});previous.pickupTime=recordedPickup(shipment);
     shipment.pickupCycleHistory.push(previous);
     state.pickupBindings.filter(function(b){return b.shipmentId===shipment.id&&b.cycleId===previous.id&&(b.status==='confirmed'||b.status==='review_required');}).forEach(function(b){bindingStatus(b,'cycle_closed','logistics_reroute');});
     shipment.pickupCycle={id:newId(state,'cycle-'),startedAt:evidence.time,status:'active',evidenceKey:JSON.stringify([evidence.time,evidence.description])};
-    state.operations.forEach(function(op){if(op.shipmentId===shipment.remoteId&&op.serviceKey===shipment.serviceKey&&['pick','restore','resumeAutoPickup'].indexOf(op.action)>=0&&(op.localCycleId===previous.id||!op.localCycleId&&op.occurredAt<evidence.time)){op.status='cycle_closed';op.closeReason='pickup_cycle_changed';}});
+    state.operations.forEach(function(op){if((op.shipmentId===shipment.remoteId||(shipment.remoteAliases||[]).indexOf(op.shipmentId)>=0)&&op.serviceKey===shipment.serviceKey&&['pick','restore','resumeAutoPickup'].indexOf(op.action)>=0&&(op.localCycleId===previous.id||!op.localCycleId&&op.occurredAt<evidence.time)){op.status='cycle_closed';op.closeReason='pickup_cycle_changed';}});
     delete shipment.manualPicked;shipment.picked=false;
     clearPickupTime(shipment);delete shipment.pickupManualAt;delete shipment.pickupManualAction;delete shipment.pickupManualOperation;delete shipment.pickupConfirmedAt;delete shipment.pickupManualPickedAtSent;
     if(shipment.pickupCompletion)shipment.pickupCompletion={version:1,autoPicked:false,manualOverride:'',completedAt:0,evidence:null};
@@ -1373,22 +1446,25 @@ var PickCodeCore = (function () {
     if(correction&&group.stationCorrection&&group.stationCorrection.id===correction.id&&!activeMembers(state,group).some(function(member){return member.shipmentId;}))delete group.stationCorrection;
   }
   function coalesceShipmentAliases(state,existing,input,aliases) {
-    var target=existing.slice().sort(function(a,b){
+    var shared=aliases.some(function(alias){return alias.reason==='pdd_shared_waybill';});
+    var canonical=shared&&existing.find(function(ship){return (ship.remoteCanonicalId||ship.remoteId)===input.id;});
+    var target=canonical||existing.slice().sort(function(a,b){
       function weight(ship){return state.operations.filter(function(op){return op.shipmentId===ship.remoteId&&op.serviceKey===ship.serviceKey&&op.status!=='cycle_closed';}).length*100+state.pickupBindings.filter(function(binding){return binding.shipmentId===ship.id;}).length*10+(ship.stationCorrection?5:0)+(ship.remoteId===input.id?1:0);}
       return weight(b)-weight(a);
     })[0];
     existing.forEach(function(ship){
       var remote=ship.remoteCanonicalId||ship.remoteId,bridge=aliases.filter(function(a){return a.oldShipmentId===remote;})[0];
       if(remote!==input.id&&(!bridge||!bridge.sourceCycleId||!bridge.targetCycleId||!input.pickupCycle||bridge.targetCycleId!==input.pickupCycle.id||ship.pickupCycle&&ship.pickupCycle.remoteId&&ship.pickupCycle.remoteId!==bridge.sourceCycleId))fail('包裹身份映射缺少可验证的周期桥，请导出数据核对');
-      if(ship!==target&&['manualPicked','manualHidden'].some(function(key){return ship[key]!==undefined&&target[key]!==undefined&&ship[key]!==target[key];}))fail('包裹身份映射与本地人工决定冲突，请导出数据核对');
-      if(ship!==target&&ship.stationCorrection&&target.stationCorrection&&ship.stationCorrection.stationId!==target.stationCorrection.stationId)fail('包裹身份映射与本地站点修正冲突，请导出数据核对');
+      if(ship!==target&&ship.orderId===target.orderId&&['manualPicked','manualHidden'].some(function(key){return ship[key]!==undefined&&target[key]!==undefined&&ship[key]!==target[key];}))fail('包裹身份映射与本地人工决定冲突，请导出数据核对');
+      if(ship!==target&&ship.orderId===target.orderId&&ship.stationCorrection&&target.stationCorrection&&ship.stationCorrection.stationId!==target.stationCorrection.stationId)fail('包裹身份映射与本地站点修正冲突，请导出数据核对');
     });
     state.shipmentIdentityHistory=state.shipmentIdentityHistory||[];
     existing.forEach(function(ship){
       if(ship===target)return;
       state.shipmentIdentityHistory.push({shipment:clone(ship),targetShipmentId:target.id,reason:'server_confirmed_alias',mergedAt:Date.now()});
-      ['manualPicked','manualHidden','stationCorrection'].forEach(function(key){if(target[key]===undefined&&ship[key]!==undefined)target[key]=clone(ship[key]);});
-      if(target.pickedAt===undefined&&ship.pickedAt!==undefined){savePickupTime(target,recordedPickup(ship));target.pickedAtCycleId=ensurePickupCycle(state,target).id;['pickupManualAt','pickupManualAction','pickupManualOperation','pickupConfirmedAt','pickupManualPickedAtSent'].forEach(function(key){if(ship[key]!==undefined)target[key]=ship[key];});}
+      var sameOrder=ship.orderId===target.orderId;
+      (sameOrder?['manualPicked','manualHidden','stationCorrection']:['stationCorrection']).forEach(function(key){if(target[key]===undefined&&ship[key]!==undefined)target[key]=clone(ship[key]);});
+      if(sameOrder&&target.pickedAt===undefined&&ship.pickedAt!==undefined){savePickupTime(target,recordedPickup(ship));target.pickedAtCycleId=ensurePickupCycle(state,target).id;['pickupManualAt','pickupManualAction','pickupManualOperation','pickupConfirmedAt','pickupManualPickedAtSent'].forEach(function(key){if(ship[key]!==undefined)target[key]=ship[key];});}
       if(target.manualPicked!==undefined)target.picked=target.manualPicked;
       if(target.manualHidden!==undefined)target.hidden=target.manualHidden;
       target.remoteAliases=unique((target.remoteAliases||[]).concat(ship.remoteId,ship.remoteCanonicalId||'',ship.remoteAliases||[]));
@@ -1398,7 +1474,7 @@ var PickCodeCore = (function () {
         var seen={};item.members=item.members.filter(function(member){if(!member.shipmentId||member.closedCycleId)return true;var previous=seen[member.shipmentId];if(!previous){seen[member.shipmentId]=member;return true;}if(member.independentPicked!==undefined)previous.independentPicked=member.independentPicked;return false;});
         item.history.forEach(function(entry){if(entry.sourceId===ship.id)entry.sourceId=target.id;});
       });
-      state.operations.forEach(function(op){if(op.shipmentId===ship.remoteId&&op.serviceKey===ship.serviceKey&&op.localCycleId===oldCycle)op.localCycleId=newCycle;});
+      state.operations.forEach(function(op){if((op.shipmentId===ship.remoteId||(ship.remoteAliases||[]).indexOf(op.shipmentId)>=0)&&op.serviceKey===ship.serviceKey&&op.localCycleId===oldCycle)op.localCycleId=newCycle;});
       state.sources.forEach(function(source){if(source.retiredCycleShipmentId===ship.id)source.retiredCycleShipmentId=target.id;});
       state.shipments=state.shipments.filter(function(row){return row!==ship;});
     });
@@ -1409,7 +1485,15 @@ var PickCodeCore = (function () {
     if(!input||input.version!==1||['transit','arrived','signed','unknown','returning','returned'].indexOf(input.status)<0||['doorstep','station','locker','unknown'].indexOf(input.deliveryMode)<0||typeof input.requiresReceiptConfirmation!=='boolean'||!input.station||!input.quality||!text(input.evidenceKey,300))fail('平台规范结果格式无效');
     var station=input.station,quality={};
     ['arrivalTime','shippedTime','station','courier'].forEach(function(key){var value=input.quality[key];if(!value||['known','unknown','ambiguous'].indexOf(value.state)<0)fail('平台字段质量格式无效');quality[key]={state:value.state,reasonCode:text(value.reasonCode,100)};});
-    return {version:1,status:input.status,deliveryMode:input.deliveryMode,requiresReceiptConfirmation:input.requiresReceiptConfirmation,awaitingShipment:input.awaitingShipment===true,station:{rawName:text(station.rawName===undefined?station.displayName:station.rawName,300),id:text(station.id,200),name:text(station.name,200),subLocation:text(station.subLocation,100),displayName:text(station.displayName,300),conflict:station.conflict===true},courierPhones:(Array.isArray(input.courierPhones)?input.courierPhones:[]).slice(0,20).filter(function(value){return value&&/^\+?[\d -]{5,30}$/.test(value.phone);}).map(function(value){return {phone:text(value.phone,30),text:text(value.text,300)};}),quality:quality,evidenceKey:text(input.evidenceKey,300)};
+    var arrivalEvidence=input.arrivalEvidence;
+    if(arrivalEvidence!==undefined){
+      if(!arrivalEvidence||!/^(taobao|jd|pdd|other)\.arrival_evidence$/.test(arrivalEvidence.methodId)||arrivalEvidence.methodVersion!==2||!Array.isArray(arrivalEvidence.candidates)||arrivalEvidence.candidates.length>5)fail('到站候选证据格式无效');
+      arrivalEvidence={methodId:arrivalEvidence.methodId,methodVersion:2,candidates:arrivalEvidence.candidates.map(function(candidate){
+        if(!candidate||typeof candidate.time!=='number'||!isFinite(candidate.time)||candidate.time<=0||candidate.time>9007199254740991||Math.floor(candidate.time)!==candidate.time||['second','minute','unknown'].indexOf(candidate.precision)<0||candidate.source!=='platform_event'||typeof candidate.eventRef!=='string'||!/^[a-f0-9]{64}$/.test(candidate.eventRef)||typeof candidate.station!=='string'||candidate.station.length>300||typeof candidate.stationId!=='string'||candidate.stationId.length>128||typeof candidate.usableForCurrent!=='boolean')fail('到站候选证据格式无效');
+        return {time:candidate.time,precision:candidate.precision,source:'platform_event',eventRef:candidate.eventRef,station:candidate.station,stationId:candidate.stationId,usableForCurrent:candidate.usableForCurrent};
+      })};
+    }
+    return {version:1,status:input.status,deliveryMode:input.deliveryMode,requiresReceiptConfirmation:input.requiresReceiptConfirmation,awaitingShipment:input.awaitingShipment===true,station:{rawName:text(station.rawName===undefined?station.displayName:station.rawName,300),id:text(station.id,200),name:text(station.name,200),subLocation:text(station.subLocation,100),displayName:text(station.displayName,300),conflict:station.conflict===true},courierPhones:(Array.isArray(input.courierPhones)?input.courierPhones:[]).slice(0,20).filter(function(value){return value&&/^\+?[\d -]{5,30}$/.test(value.phone);}).map(function(value){return {phone:text(value.phone,30),text:text(value.text,300)};}),quality:quality,evidenceKey:text(input.evidenceKey,300),arrivalEvidence:arrivalEvidence};
   }
   function detailBinding(state) {return feedbackBinding(state)+'|'+(state.online.bindingEpoch||0);}
   function detailTarget(state,id) {
@@ -1464,6 +1548,7 @@ var PickCodeCore = (function () {
       if(!o){o={id:id,source:'online',remoteId:text(input.id,200),serviceKey:serviceKey,accountId:text(input.accountId,200)};state.orders.push(o);}
       retainFamily(o,input);
       o.platform=text(input.platform,40)||o.platform||'其他';if(input.platformOrderId!==undefined)o.platformOrderId=text(input.platformOrderId,200);o.title=text(input.title,200)||o.title||'线上包裹';
+      o.sharedShipmentIds=o.platform==='pdd'&&Array.isArray(input.sharedShipmentIds)?unique(input.sharedShipmentIds.filter(function(id){return typeof id==='string'&&id.length>0&&id.length<=200;})):[];
       o.imageUrl=productImageUrl(input.imageUrl)||productImageUrl(o.imageUrl);
       o.amount=typeof input.amount==='number'&&isFinite(input.amount)&&input.amount>=0?input.amount:null;
       var inputDate=timestamp(input.orderDate);
@@ -1497,19 +1582,40 @@ var PickCodeCore = (function () {
       var id=prefix+text(input.id,200),s=byId(state.shipments,id),updated=timestamp(input.updatedAt)||(s&&s.updatedAt)||0;
       var aliasRecords=(Array.isArray(snap.shipmentAliases)?snap.shipmentAliases:[]).filter(function(a){return a&&a.targetShipmentId===input.id&&a.accountId===input.accountId&&(!a.platform||a.platform===order.platform);});
       var aliases=aliasRecords.map(function(a){return text(a.oldShipmentId,200);});
-      var existing=state.shipments.filter(function(ship){return ship.serviceKey===serviceKey&&ship.accountId===input.accountId&&ship.orderId===order.id&&(ship.remoteId===input.id||aliases.indexOf(ship.remoteId)>=0||(ship.remoteAliases||[]).indexOf(input.id)>=0);});
+      var existing=state.shipments.filter(function(ship){
+        if(ship.serviceKey!==serviceKey||ship.accountId!==input.accountId)return false;
+        var remote=ship.remoteCanonicalId||ship.remoteId;
+        if(ship.orderId===order.id)return ship.remoteId===input.id||remote===input.id||aliases.indexOf(remote)>=0||
+          aliases.indexOf(ship.remoteId)>=0||(ship.remoteAliases||[]).indexOf(input.id)>=0;
+        if(order.platform!=='pdd'||(ship.familyId||'')!==(order.familyId||'')||!canReadRecord(scope,ship))return false;
+        var sourceOrder=byId(state.orders,ship.orderId);
+        return sourceOrder&&sourceOrder.platform==='pdd'&&sourceOrder.accountId===order.accountId
+          &&(sourceOrder.familyId||'')===(order.familyId||'')&&canReadRecord(scope,sourceOrder)
+          &&(sourceOrder.sharedShipmentIds||[]).indexOf(input.id)>=0&&aliasRecords.some(function(a){
+            return a.reason==='pdd_shared_waybill'&&a.oldShipmentId===remote&&a.sourceCycleId
+              &&input.pickupCycle&&a.targetCycleId===input.pickupCycle.id&&ship.pickupCycle&&ship.pickupCycle.remoteId===a.sourceCycleId;
+          });
+      });
       if(existing.length>1)s=coalesceShipmentAliases(state,existing,input,aliasRecords);
       if(!s&&existing.length===1)s=existing[0];
       var identityRemap=!!(s&&s.remoteCanonicalId!==input.id&&s.remoteId!==input.id&&aliases.indexOf(s.remoteId)>=0);
-      if(!input.id||!input.orderId||!canReadRecord(scope,{accountId:text(input.accountId,200),familyId:s&&s.familyId||familyId(input.familyId)||order.familyId})||(s&&(s.accountId!==input.accountId||s.orderId!==order.id)))fail('线上运单账号无效');
+      if(!input.id||!input.orderId||!canReadRecord(scope,{accountId:text(input.accountId,200),familyId:s&&s.familyId||familyId(input.familyId)||order.familyId})||(s&&(s.accountId!==input.accountId||s.orderId!==order.id&&existing.indexOf(s)<0)))fail('线上运单账号无效');
       if(!s){s={id:id,remoteId:text(input.id,200),serviceKey:serviceKey,accountId:input.accountId,orderId:order.id,picked:false,hidden:false};state.shipments.push(s);}
-      if(updated<s.updatedAt){importCompletion(state,s,input,Array.isArray(snap.capabilities)&&snap.capabilities.indexOf('pickup_completion_v1')>=0);return;}
+      if(s.orderId!==order.id){
+        delete s.manualHidden;delete s.manualPicked;delete s.pickupConfirmedAt;
+        clearPickupTime(s);s.hidden=false;s.picked=false;s.orderId=order.id;
+      }
+      if(!identityRemap&&updated<s.updatedAt){importCompletion(state,s,input,Array.isArray(snap.capabilities)&&snap.capabilities.indexOf('pickup_completion_v1')>=0);return;}
+      // Compact entities have no event history; exact input equality also covers completion changes outside updatedAt.
+      var entityInput=input.platformView&&(!input.logisticsEvents||input.logisticsEvents.length===0)?JSON.stringify(input):'';
+      if(entityInput&&s.remoteInput===entityInput&&updated===s.updatedAt&&s.platformView&&input.platformView.evidenceKey===s.platformView.evidenceKey&&!aliasRecords.length&&!state.online.needsPickupSync&&!serverChanged&&!rulesChanged&&JSON.stringify(snap.capabilities||[])===JSON.stringify(state.online.capabilities)&&importVersion<=(state.online.importVersion||0))return;
       var platformView=input.platformView!==undefined?normalizedPlatformView(input.platformView):s.platformView;
       s.remoteAliases=unique((s.remoteAliases||[]).concat(aliases,input.id));
       s.remoteCanonicalId=text(input.id,200);
+      s.waybillVerification=order.platform==='pdd'&&input.waybillVerification==='unverified'?'unverified':undefined;
       aliasRecords.forEach(function(alias){
         if(!alias.sourceCycleId||!alias.targetCycleId)return;
-        var bridge={sourceShipmentId:text(alias.oldShipmentId,200),targetShipmentId:text(input.id,200),sourceCycleId:text(alias.sourceCycleId,128),targetCycleId:text(alias.targetCycleId,128)};
+        var bridge={sourceShipmentId:text(alias.oldShipmentId,200),targetShipmentId:text(input.id,200),sourceCycleId:text(alias.sourceCycleId,128),targetCycleId:text(alias.targetCycleId,128),sharedWaybill:alias.reason==='pdd_shared_waybill'};
         s.remoteCycleBridges=(s.remoteCycleBridges||[]).filter(function(previous){return previous.sourceShipmentId!==bridge.sourceShipmentId;});s.remoteCycleBridges.push(bridge);
       });
       var remoteCycle=input.pickupCycle;
@@ -1567,10 +1673,19 @@ var PickCodeCore = (function () {
       if(!completionImported&&cycleBefore===s.pickupCycle.id&&s.manualPicked===undefined&&typeof input.picked==='boolean')s.picked=input.picked;
       if(s.manualHidden===undefined&&typeof input.hidden==='boolean')s.hidden=input.hidden;
       rememberPlatformLogistics(s);
+      if(entityInput)s.remoteInput=entityInput;else delete s.remoteInput;
     });
-    (snap.deletedIds||[]).forEach(function(id){var o=byId(state.orders,prefix+id),s=byId(state.shipments,prefix+id);if(o)o.deleted=true;if(s)s.deleted=true;});
+    var sharedAliasTargets=Object.create(null);
+    (snap.shipmentAliases||[]).forEach(function(alias){
+      if(alias&&alias.reason==='pdd_shared_waybill')sharedAliasTargets[alias.oldShipmentId]=alias.targetShipmentId;
+    });
+    (snap.deletedIds||[]).forEach(function(id){
+      var o=byId(state.orders,prefix+id),s=byId(state.shipments,prefix+id);
+      if(o)o.deleted=true;
+      if(s&&(!sharedAliasTargets[id]||s.remoteCanonicalId!==sharedAliasTargets[id]))s.deleted=true;
+    });
     (snap.hiddenIds||[]).forEach(function(id){var o=byId(state.orders,prefix+id),s=byId(state.shipments,prefix+id);if(o&&o.manualHidden===undefined)o.hidden=true;if(s&&s.manualHidden===undefined)s.hidden=true;});
-    state.online.accounts=publicAccounts(snap.accounts);state.online.families=publicFamilies(snap.families);state.online.familyIds=scope.familyIds;state.online.legacyAccountIds=scope.legacyAccountIds;state.online.hasFamilyScope=scope.hasFamilyScope;state.online.revision=snap.serverRevision;state.online.importVersion=importVersion;state.online.serverVersion=text(snap.serverVersion,40);state.online.capabilities=(Array.isArray(snap.capabilities)?snap.capabilities:[]).filter(function(c){return ['syncJobs','conditionalSync','orderRefresh','orderDateOverride','station_aliases_v1','pickup_completion_v1','pickup_confirmed_at_v1','matching_feedback_v1','station_rule_receipts_v1','recognition_workflow_v1','interaction_diagnostics_v1','pickup_cycles_v1','order_retention_v1','normalized_shipments_v1','compact_snapshot_v1','shipment_details_v1'].indexOf(c)>=0;});state.online.lastSuccessAt=timestamp(p.syncedAt)||Date.now();state.online.error='';state.online.errorCode='';
+    state.online.accounts=publicAccounts(snap.accounts);state.online.families=publicFamilies(snap.families);state.online.familyIds=scope.familyIds;state.online.legacyAccountIds=scope.legacyAccountIds;state.online.hasFamilyScope=scope.hasFamilyScope;state.online.revision=snap.serverRevision;state.online.importVersion=importVersion;state.online.serverVersion=text(snap.serverVersion,40);state.online.capabilities=(Array.isArray(snap.capabilities)?snap.capabilities:[]).filter(function(c){return ['syncJobs','conditionalSync','orderRefresh','orderDateOverride','station_aliases_v1','pickup_completion_v1','pickup_confirmed_at_v1','matching_feedback_v1','station_rule_receipts_v1','recognition_workflow_v1','interaction_diagnostics_v1','interaction_diagnostics_v2','pickup_cycles_v1','order_retention_v1','normalized_shipments_v1','compact_snapshot_v1','shipment_details_v1'].indexOf(c)>=0;});state.online.lastSuccessAt=timestamp(p.syncedAt)||Date.now();state.online.error='';state.online.errorCode='';
     if(capability(state,'pickup_completion_v1')&&snap.pickupCompletion&&snap.pickupCompletion.version===1){
       state.online.pickupCompletion={version:1,enabled:snap.pickupCompletion.enabled===true,aiEnabled:snap.pickupCompletion.aiEnabled===true,aiState:text(snap.pickupCompletion.aiState,80),message:text(snap.pickupCompletion.message,300)};
     } else delete state.online.pickupCompletion;
@@ -1609,7 +1724,7 @@ var PickCodeCore = (function () {
     } finally { snapshotIndex=previousIndex; }
   }
   function newId(state, prefix) { state.sequence++; return prefix + state.sequence; }
-  function sourceFor(state, id) { return state.sources.filter(function (s) { return s.id === id; })[0]; }
+  function sourceFor(state, id) { return byId(state.sources,id); }
   function itemFor(state, id) { var found = state.items.filter(function (i) { return i.id === id && !i.deleted; })[0]; if (!found) fail('记录已变化，请刷新后重试'); return found; }
   function fromParsed(state, source, result) {
     source.kind = result.kind;
@@ -1662,13 +1777,52 @@ var PickCodeCore = (function () {
     }
     queueManualMatch(state,source);
   }
-  function dispatch(stateJson, requestJson) {
+  function metadataProjection(state,request,committed) {
+    if(!committed||!committed.snapshot)return null;
+    // Retention changes at China midnight; an older projection must be rebuilt.
+    if(Math.floor((committed.at+8*3600000)/86400000)!==Math.floor((Date.now()+8*3600000)/86400000))return null;
+    if(!state.online||!state.stationEnhancement||!Array.isArray(state.stationEnhancement.pending)||state.stationEnhancement.pending.length||!state.shipments||state.shipments.some(function(s){return !s.platformView;}))return null;
+    var p=request.payload||{},next={},action=request.action;
+    Object.keys(state).forEach(function(k){next[k]=state[k];});
+    next.online=clone(state.online);next.matchingFeedback=clone(state.matchingFeedback);next.recognitionIssues=clone(state.recognitionIssues);
+    function only(value,keys){return Object.keys(value).every(function(k){return keys.indexOf(k)>=0;});}
+    function equal(a,b){return JSON.stringify(a)===JSON.stringify(b);}
+    if(action==='syncMeta'){
+      if(!only(p,['lastSuccessAt','errorCode','error','jobs']))return null;
+      ['lastSuccessAt','errorCode','error'].forEach(function(k){if(p[k]!==undefined)next.online[k]=clone(p[k]);});
+      if(p.jobs!==undefined)next.online.jobs=publicJobs(p.jobs);
+    }else if(action==='syncMetadata'){
+      if(!only(p,['meta','dataVersion','syncedAt'])||!p.meta||!only(p.meta,['schemaVersion','projectionVersion','identity','metadataOnly','dataVersion','serverRevision','serverVersion','accounts','families','familyIds','legacyAccountIds','accountIds','stationRules','stationRulesVersion','serverLogisticsRules','serverLogisticsRulesVersion','capabilities','pickupCompletion','matchingFeedback','recognitionIssues','syncJobs','syncWarnings']))return null;
+      if(p.meta.schemaVersion!==undefined&&p.meta.schemaVersion!==1||p.meta.projectionVersion!==undefined&&p.meta.projectionVersion!==2||p.meta.identity!==undefined&&!equal(p.meta.identity,{version:1}))return null;
+      importMetadata(next,p);
+      if(!['stationRules','stationRulesVersion','serverLogisticsRules','serverLogisticsRulesVersion','matchingFeedback','recognitionIssues'].every(function(k){return equal(next[k],state[k]);}))return null;
+    }else return null;
+    function businessOnline(online){
+      var value=clone(online);['lastSuccessAt','errorCode','error','jobs','notice','metadataRevision'].forEach(function(k){delete value[k];});
+      value.accounts.forEach(function(a){['status','lastAttemptAt','lastSuccessAt','lastFullSuccessAt','warnings','error'].forEach(function(k){delete a[k];});});
+      return value;
+    }
+    if(!equal(businessOnline(next.online),businessOnline(state.online)))return null;
+    next.online.jobs=publicJobs(next.online.jobs);recoverOnlineJobs(next.online);
+    var result=committed.snapshot,online=clone(next.online);
+    online.pendingCount=result.online.pendingCount;online.serverRevision=next.online.revision;online.recognitionIssues=result.online.recognitionIssues;
+    delete online.serviceKey;delete online.revision;delete online.hasFamilyScope;
+    result.online=online;state.online=next.online;
+    return result;
+  }
+  function dispatch(stateJson, requestJson, committedJson) {
     var state = stateJson ? JSON.parse(stateJson) : initial();
     if (state.version !== 1) fail('数据版本不兼容，请保留备份');
-    extendState(state);
-    stationRecognitionCache={};
-    restoreStationProjection(state);refreshLocalLogistics(state);applyStationCorrections(state);
     var request = JSON.parse(requestJson), action = request.action, p = request.payload || {}, now = Date.now(), item, source, rule;
+    if(committedJson&&state.pickupAddressVersion===1&&(action==='syncMeta'||action==='syncMetadata')){
+      var projected=metadataProjection(state,request,JSON.parse(committedJson));
+      if(projected)return JSON.stringify({state:state,result:projected});
+    }
+    extendState(state);
+    refreshSavedSmsAddresses(state);
+    stationRecognitionCache={};
+    carrierRecognitionCache=Object.create(null);
+    restoreStationProjection(state);refreshLocalLogistics(state);applyStationCorrections(state);
     if(action==='testLogisticsRule')return JSON.stringify({state:state,result:logistics.test(p.rule,p.sample)});
     if(action==='syncMeta') {
       if(p.bound===false||(p.baseUrl&&p.deviceId&&(p.baseUrl!==state.online.baseUrl||p.deviceId!==state.online.deviceId))){state.online.bindingEpoch=(state.online.bindingEpoch||0)+1;delete state.online.metadataRevision;delete state.online.dataVersion;}
@@ -1741,7 +1895,7 @@ var PickCodeCore = (function () {
       if(!pickedOrder||!Array.isArray(p.shipmentIds)||!selected.length)fail('请选择本次领取的运单');
       if(!boundOrder(state,pickedOrder))fail('订单不属于当前绑定账号，请重新绑定后操作');
       var selectedShips=selected.map(function(id){return byId(state.shipments,id);});
-      if(selectedShips.some(function(s){return !s||s.orderId!==pickedOrder.id||packageHidden(state,s)||!boundShipment(state,s);}))fail('运单已变化，请刷新后重试');
+      if(selectedShips.some(function(s){return !s||s.orderId!==pickedOrder.id||s.waybillVerification==='unverified'||packageHidden(state,s)||!boundShipment(state,s);}))fail('运单已变化，请刷新后重试');
       if(selectedShips.some(function(s){var g=groupForShipment(state,s.id);return g&&g.unassignedPickedCount;}))fail('请先在取件详情确认此前已取包裹');
       selectedShips.forEach(function(s){
         if(action==='resumeAutoPickup'){

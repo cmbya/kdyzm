@@ -10,17 +10,26 @@ import { effectivePicked, pickupCompletionState } from './pickup-completion.mjs'
 import { normalizeRetentionFields, orderRetention, retainedSignedShipment, validRetentionDate } from './order-retention.mjs';
 import { cookieIdentity } from './cookie-sync.mjs';
 import { COLLECTION_COOLDOWN, scheduledSyncAt } from './collection-schedule.mjs';
-import { jdShipmentStatus, retainMilestoneEvents, shippingEvidence } from './shipment-lifecycle.mjs';
+import { jdShipmentStatus, retainMilestoneEvents, shippingEvidence, shippingEvent } from './shipment-lifecycle.mjs';
 import { normalizeProductImageUrl } from './product-image.mjs';
 import { prepareUpgradeBackup } from './upgrade-backup.mjs';
-import { ShipmentViewCache } from './shipment-view.mjs';
-import { normalizeTaobaoPickupCode } from './taobao-pickup-code.mjs';
+import { ShipmentViewCache, shipmentArrivalEvidence } from './shipment-view.mjs';
+import { normalizeCabinetPickupCode } from './taobao-pickup-code.mjs';
 
 export const stableId = (...values) => hash(JSON.stringify(values)).slice(0, 32);
 const parse = row => row && JSON.parse(row.data);
 const validTime = value => Number.isSafeInteger(value) && value > 0 && value <= 8640000000000000 ? value : 0;
 const shortText = (value, limit) => typeof value === 'string' ? value.slice(0, limit) : '';
 const waybillKey = value => String(value || '').normalize('NFKC').replace(/\s+/gu, '').toUpperCase();
+function collectionCoverage(value, checkedAt) {
+  const counts = ['pagesRead', 'pageLimit', 'seenOrders', 'activeOrders', 'trackedOutsideWindow'];
+  if (!value || value.version !== 1 || value.scope !== 'active_orders' || !['complete', 'partial'].includes(value.status)
+    || !['end', 'page_limit', 'repeated_page'].includes(value.reason)
+    || counts.some(key => !Number.isSafeInteger(value[key]) || value[key] < 0)) return undefined;
+  return { version: 1, scope: 'active_orders', status: value.status, reason: value.reason,
+    ...Object.fromEntries(counts.map(key => [key, value[key]])), checkedAt };
+}
+
 function logisticsData(input, old = {}, reuseEvents = false, rules, now) {
   const checkedAt = validTime(input.logisticsCheckedAt);
   if (checkedAt && checkedAt < (old.logisticsCheckedAt || 0)) return logisticsData({}, old, false, rules, now);
@@ -74,18 +83,27 @@ function pickupData(input = {}, old = {}, events = [], rules, now = Date.now(), 
   const newCycle = events.some(event => pickupCycleReset(event.description || '') && (!event.time || event.time <= now) && (!event.time || event.time >= validTime(old.arrivalAt)));
   const stationConflict = input.station && old.station && ['platform_event', 'locker'].includes(input.stationSource)
     && input.station.replace(/[\s\p{P}]/gu, '') !== old.station.replace(/[\s\p{P}]/gu, '');
-  if (evidence.arrivalAt && (!explicitArrival || evidence.arrivalAt >= arrivalAt)) {
+  const exitUsedAsArrival = platform === 'pdd' && result.arrivalAtSource === 'platform_event' && arrivalAt
+    && events.some(event => event.time === arrivalAt && globalThis.PickCodeLogistics.pddCabinetExit(event));
+  if (evidence.arrivalAt && (!explicitArrival || evidence.arrivalAt >= arrivalAt || exitUsedAsArrival)) {
     const keepSpecificStation = !newCycle && station && !genericPickupStation(station) && genericPickupStation(evidence.station);
     const useEvidenceStation = evidence.station && !keepSpecificStation;
     result = { ...evidence, station: useEvidenceStation ? evidence.station : newCycle || evidence === doorstep ? '' : station,
       stationSource: useEvidenceStation ? evidence.stationSource : newCycle || evidence === doorstep ? 'unknown' : result.stationSource };
   }
-  else if (reset || (!explicitArrival && stationConflict)) result = evidence;
+  else if (exitUsedAsArrival || reset || (!explicitArrival && stationConflict)) result = evidence;
   else if (rules && input.logisticsState === 'ok' && input.logisticsEvents?.length && !explicitArrival
     && Object.hasOwn(input, 'arrivalAt') && old.arrivalAtSource === 'platform_event' && !input.logisticsTruncated && !old.logisticsTruncated
     && !events.some(event => logisticsEventTimeIssue(event, now) === 'timeConflict')) {
     // A successful refreshed track supersedes previous template evidence. Structured locker evidence remains valid.
     result = evidence;
+  }
+  if (pickup.station && !genericPickupStation(pickup.station) && input.stationSource !== 'locker' && !input.station) {
+    result.station = pickup.station; result.stationSource = pickup.stationSource;
+  }
+  const candidate = shipmentArrivalEvidence({ ...result, logisticsEvents: events }, { platform, rules, now }).candidates[0];
+  if (candidate && !candidate.usableForCurrent && !['locker_arrival', 'locker_created'].includes(result.arrivalAtSource)) {
+    result.arrivalAt = 0; result.arrivalAtSource = 'unknown'; result.arrivalAtPrecision = 'unknown';
   }
   // Legacy cache timestamps and station names carry no provenance on their own.
   return result;
@@ -93,6 +111,7 @@ function pickupData(input = {}, old = {}, events = [], rules, now = Date.now(), 
 const genericCarrier = value => /^(?:快递|物流|快递公司|物流公司|其他|其它|其他快递|其它快递|未知|未知快递|未知物流|UNKNOWN|OTHER|EXPRESS)$/iu.test(String(value || '').normalize('NFKC').trim());
 // Older PDD imports stored cabinet.companyName pickup operators in the carrier field.
 const pddCabinetCarrier = (value, platform) => platform === 'pdd' && /(?:代收点|快递超市|驿站|快递柜|自提柜)$/u.test(String(value || '').normalize('NFKC').trim());
+const knownCarriers = new Set(['ZTO', 'YTO', 'STO', 'SF', 'YUNDA', 'JTSD', 'YZPY', 'EMS', 'JD', 'HTKY']);
 const carrierKey = value => {
   if (genericCarrier(value)) return '';
   const name = String(value || '').normalize('NFKC').toUpperCase().replace(/[\s._-]+/gu, '');
@@ -105,6 +124,47 @@ const carrierKey = value => {
 
 const platformPackageKey = input => String(input?.platformPackageKey || input?.platformPackageId || input?.packageKey || input?.packageId || '').trim();
 const identifierSource = input => shortText(input?.identifierSource || input?.source || 'import', 80) || 'import';
+const pddSharedWaybill = 'pdd_shared_waybill';
+const pddCarrierStatuses = new Set(['GOT', 'DEPARTURE', 'ARRIVAL', 'SEND', 'IN_CABINET', 'OUT_CABINET', 'SIGNED', 'DELIVERED']);
+const pddOrderStatuses = new Set(['CREATE', 'CONFIRM', 'PRINT', 'PICK', 'CHECK', 'PACKAGE']);
+const hasPickupDecision = shipment => shipment.picked || shipment.hidden || shipment.deleted || shipment.manualAt
+  || shipment.pickupManualAt || shipment.pickupManualOperation || shipment.pickupCompletion?.manualOverride || shipment.pickupCompletion?.autoPicked;
+const initialPickupCycle = shipment => shipment.pickupCycle?.id && shipment.pickupCycle.status === 'active'
+  && shipment.pickupCycle.evidenceKey === 'initial' && !shipment.pickupCycleHistory?.length;
+const pddCarrierTrack = (shipment, now) => (shipment.logisticsEvents || []).filter(event => event.provider === 'pdd'
+  && pddCarrierStatuses.has(event.providerStatus) && validTime(event.time) && event.time <= now && !logisticsEventTimeIssue(event, now));
+const pddTrackKey = event => JSON.stringify([event.time, event.providerStatus, event.providerSubStatus || '', logisticsEventDescriptionKey(event)]);
+function pddOrderEventKey(event, now) {
+  if (event.provider !== 'pdd' || !validTime(event.time) || event.time > now || logisticsEventTimeIssue(event, now)) return '';
+  if (pddOrderStatuses.has(event.providerStatus)) return pddTrackKey(event);
+  if (!event.providerStatus && event.providerStatusTag === '已发货' && /^(?:商家|卖家)已发货/u.test(event.description)) {
+    return JSON.stringify([event.time, 'merchant_dispatch']);
+  }
+  return '';
+}
+
+function pddUnverifiedWaybills(shipments, now) {
+  const orderGroups = new Map();
+  for (const shipment of shipments) {
+    if (!orderGroups.has(shipment.orderId)) orderGroups.set(shipment.orderId, []);
+    orderGroups.get(shipment.orderId).push(shipment);
+  }
+  const unverified = new Set();
+  for (const group of orderGroups.values()) {
+    if (group.length < 2) continue;
+    const confirmed = group.filter(shipment => shipment.logisticsState === 'ok' && pddCarrierTrack(shipment, now).length)
+      .map(shipment => ({ waybill: waybillKey(shipment.waybillNo), milestones: new Set(shipment.logisticsEvents.map(event => pddOrderEventKey(event, now)).filter(Boolean)) }));
+    if (!confirmed.length) continue;
+    for (const shipment of group) {
+      if (hasPickupDecision(shipment) || !initialPickupCycle(shipment) || shipment.logisticsTruncated || shipment.pickupCode || shipment.arrivalAt
+        || !['transit', 'unknown'].includes(shipment.status) || !['unavailable', 'empty', 'error'].includes(shipment.logisticsState)) continue;
+      const events = (shipment.logisticsEvents || []).map(event => pddOrderEventKey(event, now));
+      if (events.length >= 2 && events.every(Boolean)
+        && confirmed.some(sibling => sibling.waybill !== waybillKey(shipment.waybillNo) && events.every(key => sibling.milestones.has(key)))) unverified.add(shipment.id);
+    }
+  }
+  return unverified;
+}
 const cycleReset = (events, current, now) => {
   const start = validTime(current?.startedAt);
   return (events || []).filter(event => pickupCycleReset(event?.description || '') && validTime(event?.time) > start && validTime(event?.time) <= validTime(now))
@@ -210,13 +270,13 @@ export class Store {
       }
     }
     if (this.reconcileDuplicateShipments()) changed = true;
+    if (this.reconcilePddSharedWaybills().length) changed = true;
     if (changed) this.revision();
   }
   reconcileDuplicateShipments(accountId = '') {
     const rows = (accountId ? this.db.prepare('SELECT data FROM shipments WHERE account_id=?').all(accountId)
       : this.db.prepare('SELECT data FROM shipments').all()).map(parse).filter(shipment => this.shipmentAlias(shipment.id).id === shipment.id);
     const accounts = new Map(this.accounts().map(account => [account.id, account]));
-    const knownCarriers = new Set(['ZTO', 'YTO', 'STO', 'SF', 'YUNDA', 'JTSD', 'YZPY', 'EMS', 'JD', 'HTKY']);
     const waybillGroups = new Map(), groups = [];
     for (const shipment of rows) {
       const carrier = carrierKey(shipment.carrier), waybill = waybillKey(shipment.waybillNo), account = accounts.get(shipment.accountId);
@@ -259,6 +319,53 @@ export class Store {
           .run(old.id, target.id, target.accountId, account.platform, 'normalized_legacy_identity',
             'Same account, order and normalized waybill with one specific carrier; no conflicting package or manual decision', this.now(), old.pickupCycle.id, target.pickupCycle.id);
         changed++;
+      }
+    }
+    return changed;
+  }
+  reconcilePddSharedWaybills(accountId = '', changedIds) {
+    const accounts = this.accounts().filter(account => account.platform === 'pdd' && (!accountId || account.id === accountId));
+    const now = this.now(), changed = [];
+    for (const account of accounts) {
+      const rows = this.db.prepare('SELECT data FROM shipments WHERE account_id=?').all(account.id).map(parse);
+      const aliases = this.db.prepare('SELECT old_shipment_id,target_shipment_id FROM shipment_aliases WHERE account_id=?').all(account.id);
+      const sources = new Set(aliases.map(alias => alias.old_shipment_id));
+      const targets = new Set(aliases.map(alias => alias.target_shipment_id));
+      const groups = new Map();
+      for (const shipment of rows) {
+        const carrier = carrierKey(shipment.carrier), waybill = waybillKey(shipment.waybillNo);
+        if (sources.has(shipment.id) || pddCabinetCarrier(shipment.carrier, 'pdd') || !knownCarriers.has(carrier) || !/^[A-Z0-9]{8,40}$/u.test(waybill)) continue;
+        const key = JSON.stringify([carrier, waybill]);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(shipment);
+      }
+      for (const members of groups.values()) {
+        if (members.length < 2 || new Set(members.map(s => s.orderId)).size !== members.length
+          || changedIds && !members.some(s => changedIds.has(s.id))) continue;
+        const first = members[0], familyId = first.familyId || '', archived = !!this.order(first.orderId)?.archived;
+        // Same-number parcels may still be separate platform boxes or belong to a later delivery cycle.
+        if (members.some(s => {
+          const order = this.order(s.orderId);
+          return !order || order.hidden || order.deleted || !!order.archived !== archived
+            || (order.familyId || '') !== familyId || (s.familyId || '') !== familyId || !initialPickupCycle(s)
+            || s.hidden || s.deleted || s.logisticsTruncated || s.logisticsState !== 'ok'
+            || s.status !== first.status || s.shippedAt !== first.shippedAt || s.arrivalAt !== first.arrivalAt
+            || s.station !== first.station || s.pickupCode !== first.pickupCode
+            || this.db.prepare('SELECT 1 FROM shipment_identifiers WHERE shipment_id=? AND platform_package_key<>? LIMIT 1').get(s.id, '');
+        })) continue;
+        const evidence = shipment => pddCarrierTrack(shipment, now).map(pddTrackKey).sort();
+        const expected = evidence(first);
+        if (expected.length < 2 || members.some(s => JSON.stringify(evidence(s)) !== JSON.stringify(expected))) continue;
+        const ids = new Set(members.map(s => s.id));
+        const operated = new Set(this.db.prepare('SELECT data FROM operations').all().map(parse).map(operation => operation.shipmentId).filter(id => ids.has(id)));
+        const retained = members.filter(s => hasPickupDecision(s) || operated.has(s.id) || targets.has(s.id));
+        if (retained.length > 1) continue;
+        const target = retained[0] || members.slice().sort((a, b) => a.id.localeCompare(b.id))[0];
+        for (const old of members.filter(s => s.id !== target.id)) {
+          this.db.prepare(`INSERT INTO shipment_aliases(old_shipment_id,target_shipment_id,account_id,platform,reason,evidence,created_at,source_cycle_id,target_cycle_id) VALUES(?,?,?,?,?,?,?,?,?)`)
+            .run(old.id, target.id, account.id, 'pdd', pddSharedWaybill, 'Same PDD account, carrier, waybill, pickup facts and dated carrier track', now, old.pickupCycle.id, target.pickupCycle.id);
+          changed.push(old.id, target.id);
+        }
       }
     }
     return changed;
@@ -318,10 +425,24 @@ export class Store {
     if (!shipment) fail(resolved.alias ? 409 : 403, resolved.alias ? 'UNRESOLVED_TARGET' : 'SCOPE_FORBIDDEN', resolved.alias ? '包裹目标已无法解析，请重新同步后重试' : '运单不在授权范围内');
     const alias = resolved.alias;
     if (alias && (alias.account_id !== shipment.accountId || !this.canRead(device, shipment))) fail(403, 'SCOPE_FORBIDDEN', '运单不在授权范围内');
+    if (alias?.reason === pddSharedWaybill) {
+      const source = this.shipment(originalId);
+      if (!this.canRead(device, source) || !this.canRead(device, this.order(source.orderId))) fail(403, 'SCOPE_FORBIDDEN', '运单不在授权范围内');
+    }
     if (!this.canRead(device, shipment)) fail(403, 'SCOPE_FORBIDDEN', '运单不在授权范围内');
     return { shipment, alias: resolved.alias };
   }
   operationShipment(device, originalId) { return this.operationShipmentResolution(device, originalId).shipment; }
+  currentOrderShipments(order) {
+    return this.db.prepare("SELECT data FROM shipments WHERE account_id=? AND json_extract(data,'$.orderId')=?").all(order.accountId, order.id)
+      .map(parse).filter(shipment => this.shipmentAlias(shipment.id).id === shipment.id);
+  }
+  orderShipmentProjection(order, rows, aliases) {
+    const current = rows.filter(shipment => !aliases.has(shipment.id));
+    const sharedShipmentIds = [...new Set(rows.map(shipment => aliases.get(shipment.id))
+      .filter(alias => alias?.reason === pddSharedWaybill).map(alias => alias.target_shipment_id))];
+    return { sharedShipmentIds, unverifiedWaybills: order.platform === 'pdd' ? pddUnverifiedWaybills(current, this.now()) : new Set() };
+  }
   revision() {
     this.db.exec('UPDATE meta SET revision=revision+1 WHERE id=1');
     return this.db.prepare('SELECT revision FROM meta WHERE id=1').get().revision;
@@ -371,6 +492,8 @@ export class Store {
         const trustedArrival = validTime(old.arrivalAt) && ['platform_event', 'locker_arrival'].includes(old.arrivalAtSource);
         const knownStation = logistics.catalogStation(old.station, catalog).id;
         if (knownStation && trustedArrival) continue;
+        const candidate = shipmentArrivalEvidence(old, { platform: account.platform, catalog, rules, now: this.now() }).candidates[0];
+        if (candidate && !candidate.usableForCurrent) continue;
         let evidence = logistics.catalogPickupEvidence(old.logisticsEvents, catalog, rules);
         if (!evidence.arrivalAt && !trustedArrival) evidence = pickupEvidence(old.logisticsEvents, rules, true);
         if (!evidence.arrivalAt || evidence.arrivalAt > this.now() || !evidence.station && !old.station) continue;
@@ -424,7 +547,9 @@ export class Store {
     const repairedTime = dated.some(event => event.time && events.some(previous => !previous.time
       && previous.timeText === event.timeText && previous.description === event.description));
     const pickup = repairedTime ? pickupData({}, shipment, normalized, rules, now, 'taobao') : {};
-    return normalizeTaobaoPickupCode({ ...shipment, ...pickup, logisticsEvents: normalized });
+    const shipping = shipment.shippedAt === 0 && normalized.some(event => shippingEvent(event.description, 'taobao'))
+      ? shippingEvidence(normalized, shipment, now, shipment.pickupCycle, 'taobao') : {};
+    return normalizeCabinetPickupCode({ ...shipment, ...pickup, ...shipping, logisticsEvents: normalized });
   }
   shipmentView(shipment, order = this.order(shipment.orderId)) {
     shipment = this.normalizedShipment(shipment, order);
@@ -442,7 +567,8 @@ export class Store {
       && shipment.stationSource !== 'locker' && !(shipment.logisticsEvents || []).some(event => logisticsEventTimeIssue(event, now) === 'timeConflict')) {
       const catalogEvidence = globalThis.PickCodeLogistics.catalogPickupEvidence(shipment.logisticsEvents || [], catalog, rules);
       const trusted = pickup.arrivalAt && ['platform_event', 'locker_arrival'].includes(pickup.arrivalAtSource);
-      if (catalogEvidence.arrivalAt && catalogEvidence.arrivalAt <= now && (!trusted || !globalThis.PickCodeLogistics.catalogStation(pickup.station, catalog).id)) {
+      const candidate = catalogEvidence.arrivalAt ? shipmentArrivalEvidence({ ...shipment, ...pickup }, { platform, catalog, rules, now }).candidates[0] : undefined;
+      if (candidate?.usableForCurrent !== false && catalogEvidence.arrivalAt && catalogEvidence.arrivalAt <= now && (!trusted || !globalThis.PickCodeLogistics.catalogStation(pickup.station, catalog).id)) {
         pickup = { ...pickup, ...catalogEvidence, ...(trusted ? { arrivalAt: pickup.arrivalAt, arrivalAtSource: pickup.arrivalAtSource, arrivalAtPrecision: pickup.arrivalAtPrecision } : {}) };
         status = 'arrived';
       }
@@ -625,10 +751,10 @@ export class Store {
   importResult(accountId, result, { partial = false, reconcile = true } = {}) {
     const rules = result.logisticsRules ?? this.getLogisticsRules?.();
     const completionRules = this.pickupCompletion.rules(), completionConfig = this.pickupCompletion.config();
-    const parserKey = hash(JSON.stringify(['shipment-lifecycle-v6', rules, completionRules, completionConfig]));
     const changedShipmentIds = [];
     const account = this.account(accountId);
     if (!account) fail(404, 'NOT_FOUND', '账号不存在');
+    const parserKey = hash(JSON.stringify([account.platform === 'taobao' ? 'shipment-lifecycle-v7-taobao-arrival-v2' : 'shipment-lifecycle-v6-arrival-v2', rules, completionRules, completionConfig]));
     this.transaction(() => {
       const orderIds = new Map();
       const identityWarnings = [];
@@ -716,12 +842,22 @@ export class Store {
         }
         const canonicalCandidates = canonicalIds.map(candidateId => this.shipment(candidateId)).filter(candidate => candidate
           && candidate.accountId === accountId && candidate.orderId === orderId);
-        if (canonicalIds.length > 1 || canonicalCandidates.length !== canonicalIds.length) {
+        const sharedSource = !indexed.length && canonicalIds.length === 1 && !canonicalCandidates.length && sameWaybill.find(candidate => {
+          const { id, alias } = this.shipmentAlias(candidate.id);
+          return id === canonicalIds[0] && alias?.reason === pddSharedWaybill && (!carrier || carrierKey(candidate.carrier) === carrier);
+        });
+        // A linked purchase may report this package again. Its own track must not overwrite the canonical order's evidence.
+        const separatePackage = sharedSource && packageKey && input.logisticsState === 'ok'
+          && validTime(input.logisticsCheckedAt) > validTime(sharedSource.logisticsCheckedAt)
+          && pddCarrierTrack(input, this.now()).length > 0;
+        if (sharedSource && !separatePackage) continue;
+        if (!separatePackage && canonicalCandidates.length !== canonicalIds.length) {
           identityWarnings.push('包裹历史别名解析后存在多个或越权候选，未自动新增包裹，请核对');
           continue;
         }
-        const id = canonicalIds.length === 1 ? canonicalIds[0] : packageKey && observedWaybill.length && !sameWaybill.length
-          ? stableId(accountId, account.platform, orderId, carrier, waybill, 'package', packageKey) : stableId(accountId, account.platform, orderId, carrier, waybill);
+        const id = separatePackage || packageKey && observedWaybill.length && !sameWaybill.length
+          ? stableId(accountId, account.platform, orderId, carrier, waybill, 'package', packageKey)
+          : canonicalIds.length === 1 ? canonicalIds[0] : stableId(accountId, account.platform, orderId, carrier, waybill);
         const old = parse(this.db.prepare('SELECT data FROM shipments WHERE id=?').get(id));
         const { logisticsCheckedAt, logisticsDetailCheckedAt, logisticsUpdatedAt, updatedAt, ...evidence } = input;
         const logisticsEvidenceHash = hash(JSON.stringify([parserKey, evidence]));
@@ -748,13 +884,16 @@ export class Store {
         const cycleState = staleLogistics ? pickupCycleData(id, input, old || {}, old?.logisticsEvents || [], this.now())
           : pickupCycleData(id, input, old || {}, logistics.logisticsEvents, this.now());
         const { cycleChanged, ...cycle } = cycleState;
+        const resetPickupCode = (account.platform === 'pdd' && cycleChanged)
+          || (!pickup.arrivalAt && (old?.arrivalAt
+            || logistics.logisticsEvents.some(event => pickupCycleReset(event.description) && (!event.time || event.time <= this.now()))));
         const shipping = shippingEvidence(logistics.logisticsEvents, cycleChanged ? {} : old || {}, this.now(), cycle.pickupCycle, account.platform);
         const projectedStatus = account.platform !== 'jd' || ['arrived', 'signed'].includes(status) ? status
           : status === 'unknown' && ['arrived', 'signed'].includes(old?.status) ? old.status
             : jdShipmentStatus(logistics.logisticsEvents, old?.status || status, rules, this.now());
         let shipment = { id, orderId, accountId, familyId: old ? old.familyId || '' : order.familyId || '',
           familyName: old ? old.familyName || '' : order.familyName || '', waybillNo: old?.waybillNo || String(input.waybillNo), carrier: carrier ? input.carrier : old?.carrier || input.carrier || '', status: staleLogistics ? old.status : projectedStatus,
-          pickupCode: staleLogistics ? old.pickupCode || '' : input.pickupCode || (!pickup.arrivalAt && (old?.arrivalAt || logistics.logisticsEvents.some(event => pickupCycleReset(event.description) && (!event.time || event.time <= this.now()))) ? '' : old?.pickupCode) || '', ...pickup,
+          pickupCode: staleLogistics ? old.pickupCode || '' : input.pickupCode || (resetPickupCode ? '' : old?.pickupCode) || '', ...pickup,
           updatedAt: input.updatedAt || this.now(), picked: cycleChanged ? false : old?.picked || false, hidden: old?.hidden || false,
           deleted: old?.deleted || false, manualAt: old?.manualAt || 0,
           pickupCompletion: cycleChanged ? pickupCompletionState({}) : pickupCompletionState(old), pickupManualAt: cycleChanged ? 0 : old?.pickupManualAt || 0,
@@ -779,8 +918,12 @@ export class Store {
           this.db.prepare('UPDATE shipments SET data=? WHERE id=?').run(JSON.stringify(updated), old.id);
         }
       }
+      if (account.platform === 'pdd' && changedShipmentIds.length) {
+        changedShipmentIds.push(...this.reconcilePddSharedWaybills(accountId, new Set(changedShipmentIds)));
+      }
       // Absence, pagination, refunds and source signatures never change manual state or tombstones.
-      this.updateAccount(accountId, { status: partial ? 'syncing' : 'ok', ...(!partial ? { lastSuccessAt: this.now() } : {}), error: '',
+      const coverage = !partial && collectionCoverage(result.collectionCoverage, this.now());
+      this.updateAccount(accountId, { ...(coverage ? { collectionCoverage: coverage } : {}), status: partial ? 'syncing' : 'ok', ...(!partial ? { lastSuccessAt: this.now() } : {}), error: '',
         warnings: [...new Set([...(partial ? account.warnings || [] : []), ...(result.warnings || []), ...identityWarnings])] });
     });
     return { evidenceChanged: changedShipmentIds.length > 0, changedShipmentIds };
@@ -812,8 +955,23 @@ export class Store {
           ...(['second', 'minute', 'day'].includes(orderDatePrecision) ? { orderDatePrecision } : {}), retention: orderRetention(o, this.now()) };
       });
     const orderById = new Map(orders.map(order => [order.id, order]));
-    const shipments = this.db.prepare('SELECT data FROM shipments ORDER BY id').all().map(parse).filter(visible)
-      .filter(shipment => this.shipmentAlias(shipment.id).id === shipment.id).map(s => {
+    const aliasRows = this.db.prepare('SELECT old_shipment_id,target_shipment_id,account_id,platform,reason,evidence,created_at,source_cycle_id,target_cycle_id FROM shipment_aliases ORDER BY created_at').all();
+    const aliases = new Map(aliasRows.map(row => [row.old_shipment_id, row]));
+    const visibleShipments = this.db.prepare('SELECT data FROM shipments ORDER BY id').all().map(parse).filter(visible);
+    const visibleShipmentsById = new Map(visibleShipments.map(shipment => [shipment.id, shipment]));
+    const orderRows = new Map();
+    for (const shipment of visibleShipments) {
+      if (!orderRows.has(shipment.orderId)) orderRows.set(shipment.orderId, []);
+      orderRows.get(shipment.orderId).push(shipment);
+    }
+    const unverifiedWaybills = new Set();
+    for (const order of orders.filter(item => item.platform === 'pdd')) {
+      const projection = this.orderShipmentProjection(order, orderRows.get(order.id) || [], aliases);
+      const shared = projection.sharedShipmentIds.filter(id => orderById.has(visibleShipmentsById.get(id)?.orderId));
+      if (shared.length) order.sharedShipmentIds = shared;
+      for (const id of projection.unverifiedWaybills) unverifiedWaybills.add(id);
+    }
+    const shipments = visibleShipments.filter(shipment => !aliases.has(shipment.id)).map(s => {
       s = this.normalizedShipment(s, orderById.get(s.orderId));
       // Configured services publish evidence persisted by imports or explicit rule changes.
       const platform = orderById.get(s.orderId)?.platform;
@@ -827,7 +985,7 @@ export class Store {
         shipping = shippingEvidence(s.logisticsEvents || [], s, this.now(), s.pickupCycle, 'jd');
         if (!['arrived', 'signed'].includes(s.status)) publicShipment.status = jdShipmentStatus(s.logisticsEvents || [], s.status, this.getLogisticsRules?.(), this.now());
       } else if (!['shippedAt', 'shippedAtSource', 'shippedAtPrecision'].every(field => Object.hasOwn(s, field))) {
-        shipping = shippingEvidence(s.logisticsEvents || [], s, this.now());
+        shipping = shippingEvidence(s.logisticsEvents || [], s, this.now(), s.pickupCycle, platform);
       } else if (validTime(shippedAt) && shippedAt <= this.now() && shippedAtSource === 'platform_event'
         && (!s.pickupCycle?.evidenceKey || s.pickupCycle.evidenceKey === 'initial' || shippedAt > validTime(s.pickupCycle.startedAt))) {
         shipping = { shippedAt, shippedAtSource, shippedAtPrecision: ['second', 'minute'].includes(shippedAtPrecision) ? shippedAtPrecision : 'unknown' };
@@ -839,7 +997,23 @@ export class Store {
       const archived = !!orderById.get(s.orderId)?.archived;
       const receipt = retainedSignedShipment(s, archived, this.now());
       const platformView = this.shipmentView(s, orderById.get(s.orderId));
-      return { ...publicShipment, ...(archived ? { archived: true } : {}), ...(receipt || {}), ...(compactCycle ? { pickupCycle: compactCycle } : {}), ...(pickupCycleHistory?.length ? { pickupCycleHistory } : {}), ...pickup, pickupCompletion: pickupCompletionState(s), pickupCode: s.arrivalAt && !pickup.arrivalAt ? '' : s.pickupCode,
+      let pickupCode = s.arrivalAt && !pickup.arrivalAt ? '' : s.pickupCode;
+      const station = platformView.station;
+      if (platform === 'pdd' && platformView.status === 'arrived' && platformView.arrivalAt && !station.conflict && pickupCode) {
+        // Format the client fields after verifying arrival against the original station and track.
+        const formatted = normalizeCabinetPickupCode({ pickupCode, station: station.rawName });
+        if (formatted.pickupCode !== pickupCode) {
+          const location = normalizeCabinetPickupCode({ pickupCode, station: station.subLocation });
+          if (location.pickupCode === formatted.pickupCode) {
+            pickupCode = formatted.pickupCode;
+            station.rawName = formatted.station;
+            station.subLocation = location.station;
+            if (!station.id) station.displayName = formatted.station;
+            platformView.deliveryMode = 'locker';
+          }
+        }
+      }
+      return { ...publicShipment, ...(unverifiedWaybills.has(s.id) ? { waybillVerification: 'unverified' } : {}), ...(archived ? { archived: true } : {}), ...(receipt || {}), ...(compactCycle ? { pickupCycle: compactCycle } : {}), ...(pickupCycleHistory?.length ? { pickupCycleHistory } : {}), ...pickup, pickupCompletion: pickupCompletionState(s), pickupCode,
         ...(jd || shipping.shippedAt ? shipping : {}), ...manual,
         familyId: s.familyId || '', familyName: s.familyName || '', platformView,
         status: platformView.status, station: platformView.station.rawName, stationSource: platformView.stationSource,
@@ -852,8 +1026,8 @@ export class Store {
       .map(({ row, canonicalId }) => ({ accountId: row.account_id, platform: row.platform, shipmentId: canonicalId, ...(canonicalId === row.shipment_id ? {} : { originalShipmentId: row.shipment_id }), orderId: row.order_id,
         platformPackageKey: row.platform_package_key, carrier: row.carrier_raw, carrierKey: row.carrier_key, waybillNo: row.waybill_raw, waybillKey: row.waybill_key, source: row.source,
         createdAt: row.created_at, updatedAt: row.updated_at }));
-    const shipmentAliases = this.db.prepare('SELECT old_shipment_id,target_shipment_id,account_id,platform,reason,evidence,created_at,source_cycle_id,target_cycle_id FROM shipment_aliases ORDER BY created_at').all()
-      .filter(row => visibleShipmentIds.has(row.target_shipment_id)).map(row => ({ oldShipmentId: row.old_shipment_id,
+    const shipmentAliases = aliasRows.filter(row => visibleShipmentIds.has(row.target_shipment_id) && (row.reason !== pddSharedWaybill
+      || orderById.has(visibleShipmentsById.get(row.old_shipment_id)?.orderId))).map(row => ({ oldShipmentId: row.old_shipment_id,
         targetShipmentId: row.target_shipment_id, accountId: row.account_id, platform: row.platform, reason: row.reason, evidence: row.evidence, createdAt: row.created_at,
         ...(row.source_cycle_id ? { sourceCycleId: row.source_cycle_id } : {}), ...(row.target_cycle_id ? { targetCycleId: row.target_cycle_id } : {}) }));
     const familyIds = device.familyIds || [];
@@ -869,7 +1043,8 @@ export class Store {
     });
     const { enabled, aiEnabled } = this.pickupCompletion.config();
     const snapshot = { schemaVersion: 1, serverVersion, capabilities, pickupCompletion: { version: 1, enabled, aiEnabled }, identity: { version: 1 }, serverRevision: this.db.prepare('SELECT revision FROM meta WHERE id=1').get().revision, familyIds, legacyAccountIds: device.legacyAccountIds || [], families, accounts, orders, shipments, shipmentIdentifiers, shipmentAliases,
-      hiddenIds: shipments.filter(s => s.hidden).map(s => s.id), deletedIds: shipments.filter(s => s.deleted).map(s => s.id),
+      hiddenIds: shipments.filter(s => s.hidden).map(s => s.id), deletedIds: [...shipments.filter(s => s.deleted).map(s => s.id),
+        ...shipmentAliases.filter(alias => alias.reason === pddSharedWaybill).map(alias => alias.oldShipmentId)],
       events: shipments.filter(s => s.arrivalAt).map(s => ({ id: stableId(s.id, 'arrival', s.arrivalAt), shipmentId: s.id, arrivedAt: s.arrivalAt, code: s.pickupCode, stationKey: s.station })),
       syncWarnings: accounts.flatMap(a => (a.warnings || []).map(message => ({ accountId: a.id, message }))) };
     const responseLimit = Math.max(0, 3800000 - additionalBytes);
@@ -893,8 +1068,9 @@ export class Store {
     }
     if (Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > responseLimit) {
       // Optional cycle metadata is retained in SQLite and omitted only when the complete response is already over Android's cap.
+      const aliasTargets = new Set(shipmentAliases.map(alias => alias.targetShipmentId));
       for (const shipment of shipments) {
-        if (!shipment.pickupCycle || shipment.pickupCycleHistory?.length) continue;
+        if (!shipment.pickupCycle || shipment.pickupCycleHistory?.length || aliasTargets.has(shipment.id)) continue;
         delete shipment.pickupCycle;
         if (Buffer.byteLength(JSON.stringify(snapshot), 'utf8') <= responseLimit) break;
       }
@@ -993,7 +1169,12 @@ export class Store {
         const resolution = this.operationShipmentResolution(device, operation.shipmentId);
         const shipment = resolution.shipment;
         const currentCycleId = shipment.pickupCycle?.id || '';
-        if (['pick', 'restore', 'resumeAutoPickup'].includes(operation.action)) {
+        const shared = resolution.alias?.reason === pddSharedWaybill;
+        const pickupAction = ['pick', 'restore', 'resumeAutoPickup'].includes(operation.action);
+        let supersededReason = shared && (operation.action !== 'pick' || shipment.picked
+          || currentCycleId !== resolution.alias.target_cycle_id || operation.pickupCycleId !== resolution.alias.source_cycle_id)
+          ? 'shared_waybill' : '';
+        if (pickupAction && !supersededReason) {
           const aliasCycleBridge = resolution.alias && operation.pickupCycleId && operation.pickupCycleId === resolution.alias.source_cycle_id
             && currentCycleId && currentCycleId === resolution.alias.target_cycle_id;
           if (operation.pickupCycleId && currentCycleId && operation.pickupCycleId !== currentCycleId && !aliasCycleBridge) fail(409, 'PICKUP_CYCLE_CONFLICT', '领取周期已变化，请刷新后重试');
@@ -1001,8 +1182,12 @@ export class Store {
             fail(409, 'PICKUP_CYCLE_CONFLICT', '离线领取命令属于旧周期，请刷新后重试');
           }
         }
-        const pickupAction = ['pick', 'restore', 'resumeAutoPickup'].includes(operation.action);
-        const stale = pickupAction && (shipment.pickupManualOperation || shipment.pickupManualAt) && operation.occurredAt < (shipment.pickupManualAt || 0);
+        if (operation.action === 'pick' && !hasPickupDecision(shipment) && ['unavailable', 'empty', 'error'].includes(shipment.logisticsState)
+          && this.account(shipment.accountId)?.platform === 'pdd') {
+          const order = this.order(shipment.orderId);
+          if (order && pddUnverifiedWaybills(this.currentOrderShipments(order), this.now()).has(shipment.id)) supersededReason = 'waybill_unverified';
+        }
+        const stale = !!supersededReason || pickupAction && (shipment.pickupManualOperation || shipment.pickupManualAt) && operation.occurredAt < (shipment.pickupManualAt || 0);
         if (!stale) {
           if (pickupAction) {
             const state = pickupCompletionState(shipment);
@@ -1015,8 +1200,11 @@ export class Store {
           shipment.manualAt = this.now();
           this.db.prepare('UPDATE shipments SET data=? WHERE id=?').run(JSON.stringify(shipment), shipment.id);
         }
-        this.db.prepare('INSERT INTO operations VALUES(?,?,?,?)').run(device.id, operation.id, digest, JSON.stringify({ ...operation, appliedAt: this.now(), status: stale ? 'superseded' : 'applied' }));
-        if (this.account(shipment.accountId)) this.updateAccount(shipment.accountId, {}); else this.revision();
+        this.db.prepare('INSERT INTO operations VALUES(?,?,?,?)').run(device.id, operation.id, digest, JSON.stringify({ ...operation,
+          appliedAt: this.now(), status: stale ? 'superseded' : 'applied', ...(supersededReason ? { reason: supersededReason } : {}),
+          ...(shared ? { canonicalShipmentId: shipment.id } : {}) }));
+        if (this.account(shipment.accountId)) this.updateAccount(shipment.accountId, {});
+        else this.revision();
         appliedIds.push(operation.id);
       }
       return { appliedIds };
