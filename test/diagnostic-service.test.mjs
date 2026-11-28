@@ -141,7 +141,7 @@ test('station-feedback diagnostic pages expose only safe fields and never persis
   const candidateId = matchingFeedback.submit(owner, { items: [feedback] }).items[0].candidateId;
   assert.ok(candidateId);
   stations.recordAnalysis(candidateId, { startedAt: NOW, finishedAt: NOW + 1, error: { code: 'AI_INVALID_RESULT',
-    message: 'PRIVATE_AI_MESSAGE', validationFailure: { category: 'EVIDENCE_NOT_IN_INPUT', fields: ['PRIVATE_FIELD'] } },
+    message: 'PRIVATE_AI_MESSAGE', validationFailure: { category: 'UNSAFE_TEXT', fields: ['alias', 'PRIVATE_FIELD', 'alias'] } },
     result: { evidence: ['PRIVATE_ANALYSIS_SNIPPET'] } });
   stations.updateCandidate(candidateId, { status: 'failed' });
   matchingFeedback.submitRuleReceipt(owner, { stationRulesVersion: stations.revision, serverLogisticsRulesVersion: 0 },
@@ -175,7 +175,8 @@ test('station-feedback diagnostic pages expose only safe fields and never persis
   assert.equal(item.status, 'failed');
   assert.equal(item.reasonCode, 'ANALYSIS_FAILED');
   assert.equal(item.analysisAttemptCount, 1);
-  assert.equal(item.failureCategory, 'EVIDENCE_NOT_IN_INPUT');
+  assert.equal(item.failureCategory, 'UNSAFE_TEXT');
+  assert.deepEqual(item.failureFields, ['alias']);
   assert.equal(item.deviceRuleReceipt.stationRulesVersion, stations.revision);
   assert.equal(item.deviceRuleReceipt.effectStatus, 'unverified');
   assert.deepEqual(item.sourceStation, { present: true, generic: true, nonPickup: false, hasLocker: false });
@@ -194,6 +195,12 @@ test('station-feedback diagnostic pages expose only safe fields and never persis
   const legacyBefore = changes();
   const legacy = (await f.request(path, { token })).data.items.find(row => row.feedbackRef === item.feedbackRef);
   assert.equal(legacy.analysisAttemptCount, 0);
-  assert.equal(legacy.failureCategory, 'EVIDENCE_NOT_IN_INPUT');
+  assert.equal(legacy.failureCategory, 'UNSAFE_TEXT');
+  assert.deepEqual(legacy.failureFields, ['alias']);
   assert.equal(changes(), legacyBefore);
+
+  stations.recordAnalysis(candidateId, { startedAt: NOW + 2, finishedAt: NOW + 3, error: { code: 'AI_INVALID_RESULT' } });
+  const coarse = (await f.request(path, { token })).data.items.find(row => row.feedbackRef === item.feedbackRef);
+  assert.equal(coarse.failureCategory, 'AI_INVALID_RESULT');
+  assert.equal(Object.hasOwn(coarse, 'failureFields'), false);
 });

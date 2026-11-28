@@ -3,11 +3,16 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { safeStationValidationFailure } from '../src/station-text.mjs';
+import { observeParcelEta, summarizeParcelEta } from './parcel-eta-observations.mjs';
 
 const hash = value => createHash('sha256').update(String(value)).digest('hex');
 const ref = value => value ? hash(value).slice(0, 12) : '';
 const pick = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value || {}, key)).map(key => [key, value[key]]));
 const countBy = (items, key) => items.reduce((out, item) => { const name = key(item); out[name] = (out[name] || 0) + 1; return out; }, {});
+const DAY = 86400000;
+const SHANGHAI_OFFSET = 8 * 60 * 60 * 1000;
+const RECENT_DAYS = 15;
 const failureCategories = ['JSON_PARSE', 'SCHEMA_FIELDS', 'TYPE_MISMATCH', 'ENUM_MISMATCH', 'CANDIDATE_NOT_FOUND', 'EVIDENCE_NOT_IN_INPUT', 'HARD_CONFLICT'];
 const failureFields = ['version', 'target', 'action', 'reasonCode', 'candidateId', 'evidence', 'requiresReview', 'evidence.sourceId', 'evidence.quote'];
 const safeValidation = value => failureCategories.includes(value?.category)
@@ -31,16 +36,20 @@ export function safeInteraction(event) {
   return safe;
 }
 function safeDetail(detail) {
+  const orderTimes = pick(detail.order, ['orderDate', 'orderDateSource', 'orderDatePrecision']);
   return { orderRef: ref(detail.order.id), platform: detail.order.platform,
-    shipments: detail.shipments.map(row => ({ shipmentRef: ref(row.id), ...pick(row, ['status', 'picked', 'pickedAt', 'logisticsState', 'logisticsTruncated']),
+    ...orderTimes,
+    shipments: detail.shipments.map(row => ({ shipmentRef: ref(row.id), cycleRef: ref(row.pickupCycle?.id), ...pick(row, ['status', 'picked', 'pickedAt', 'pickupConfirmedAt', 'logisticsState', 'logisticsTruncated']),
       ...pick({ ...row, ...row.platformView }, ['shippedAt', 'shippedAtSource', 'shippedAtPrecision', 'arrivalAt', 'arrivalAtSource', 'arrivalAtPrecision']),
       storedTimes: pick(row, ['shippedAt', 'shippedAtSource', 'shippedAtPrecision', 'arrivalAt', 'arrivalAtSource', 'arrivalAtPrecision']),
       hasPickupCode: !!row.pickupCode, hasStation: !!row.station, eventCount: row.logisticsEvents?.length || 0,
+      station: { ref: ref(row.platformView?.station?.id), hasSubLocation: !!row.platformView?.station?.subLocation, conflict: !!row.platformView?.station?.conflict },
+      pickupEvidence: pick(row.pickupCompletion?.evidence, ['kind', 'eventTime', 'timePrecision']),
       unknownEventTimes: (row.logisticsEvents || []).filter(event => !event.time).length,
       quality: row.platformView?.quality,
       arrivalCandidates: (row.platformView?.arrivalEvidence?.candidates || []).map(candidate => pick(candidate, ['time', 'precision', 'source', 'eventRef', 'usableForCurrent'])) })) };
 }
-export async function runRecognitionAudit({ get, previous = {}, now = Date.now(), scheduledAt = null }) {
+export async function runRecognitionAudit({ get, previous = {}, now = Date.now(), scheduledAt = null, full = false, clock = Date.now }) {
   const report = { schemaVersion: 1, scheduledAt, startedAt: new Date(now).toISOString(), complete: false, requests: 0,
     details: [], interactions: { events: [], coverageGap: false }, limits: ['Retained windows are not full-day traffic.', 'Unverified fields are not accuracy measurements.', 'Inactive issues remain unresolved until verified.'] };
   const cache = structuredClone(previous), read = async path => { assert.match(path, /^\/v1\/diagnostics\//); report.requests++; return get(path); };
@@ -76,26 +85,84 @@ export async function runRecognitionAudit({ get, previous = {}, now = Date.now()
       ...pick(row, ['status', 'target', 'attempts']), validationFailure: safeValidation(row.validationFailure) }));
     const revision = hash(JSON.stringify([status.serverVersion, report.rules]));
     const byOrder = new Map(), forceRead = new Set();
+    const cutoff = full ? Math.floor((now + SHANGHAI_OFFSET) / DAY) * DAY - SHANGHAI_OFFSET - (RECENT_DAYS - 1) * DAY
+      : now - RECENT_DAYS * DAY;
+    const recent = value => Number.isSafeInteger(value) && value > 0 && value >= cutoff && value <= now;
+    if (full) {
+      const feedback = { available: true, total: 0, kindCounts: {}, reasonCounts: {}, failureCounts: {}, failureFieldCounts: {} };
+      const seenCursors = new Set();
+      let before = 0;
+      do {
+        try {
+          const page = await read(`/v1/diagnostics/station-feedback?limit=100&from=${cutoff}&before=${before}`);
+          assert.ok(Array.isArray(page.items));
+          for (const row of page.items) {
+            feedback.total++;
+            for (const [key, bucket, valid] of [['kind', feedback.kindCounts, /^(station_correction|manual_match)$/],
+              ['reasonCode', feedback.reasonCounts, /^[A-Z_]{1,64}$/], ['failureCategory', feedback.failureCounts, /^[A-Z_]{1,64}$/]]) {
+              if (typeof row[key] === 'string' && valid.test(row[key])) bucket[row[key]] = (bucket[row[key]] || 0) + 1;
+            }
+            const validation = safeStationValidationFailure({ category: row.failureCategory, fields: row.failureFields });
+            for (const field of validation?.fields || []) feedback.failureFieldCounts[field] = (feedback.failureFieldCounts[field] || 0) + 1;
+          }
+          before = page.nextCursor;
+          if (before !== null) {
+            assert.match(String(before), /^[1-9]\d*$/);
+            assert.ok(!seenCursors.has(String(before)));
+            seenCursors.add(String(before));
+          }
+        } catch (error) {
+          if (before !== 0 || error.code !== 'HTTP_404') throw error;
+          feedback.available = false;
+          before = null;
+        }
+      } while (before !== null);
+      report.stationFeedback = feedback;
+    }
+    report.orderScope = { recentDays: RECENT_DAYS, legacySamplesWithoutOrder: 0, olderClosedTasksSkipped: 0, recentSampleOrders: 0 };
     const add = (id, evidence) => { if (id) byOrder.set(id, [...(byOrder.get(id) || []), evidence]); };
     for (const sample of review.items) add(sample.orderId, sample.evidenceKey || hash(JSON.stringify(sample)));
-    for (const task of tasks) if (task.orderId) add(task.orderId, [task.id, task.status, task.reasonCode, task.sourceFingerprint, task.evidenceVersion]);
-    const historicDue = !previous.historyCheckedAt || now - previous.historyCheckedAt >= 7 * 86400000;
-    const legacy = review.items.some(sample => !sample.orderId);
-    if (historicDue || legacy) {
-      const orders = await pages('/v1/diagnostics/orders', 'orders'); report.orderPages = orders.pages;
-      for (const order of legacy ? orders.items : orders.items.slice(0, 3)) {
-        if (!byOrder.has(order.id)) byOrder.set(order.id, []);
-        forceRead.add(order.id);
+    for (const task of tasks) {
+      if (!task.orderId) continue;
+      if (['resolved', 'ignored'].includes(task.status) && !recent(task.updatedAt || task.createdAt)) {
+        report.orderScope.olderClosedTasksSkipped++;
+        continue;
       }
-      if (historicDue) cache.historyCheckedAt = now;
+      add(task.orderId, [task.id, task.status, task.reasonCode, task.sourceFingerprint, task.evidenceVersion]);
+    }
+    const sampleDue = !previous.historyCheckedAt || now - previous.historyCheckedAt >= 7 * DAY;
+    report.orderScope.legacySamplesWithoutOrder = review.items.filter(sample => !sample.orderId).length;
+    if (report.orderScope.legacySamplesWithoutOrder) report.limits.push('Some active samples lack an order reference. Use targeted platform or order lookup to verify them.');
+    if (full || sampleDue) {
+      const orders = await pages('/v1/diagnostics/orders', 'orders'); report.orderPages = orders.pages;
+      const activityDate = order => order.orderDate || order.firstSeenAt;
+      const pendingEta = new Set(Object.values(cache.etaObservations || {})
+        .filter(row => !row.exclusion && row.shippingObservedAt && !row.arrivalObservedAt).map(row => row.orderRef));
+      const samples = full ? orders.items.filter(order => !order.archived || recent(activityDate(order)) || pendingEta.has(ref(order.id)))
+        : orders.items.filter(order => !byOrder.has(order.id) && recent(activityDate(order)))
+        .sort((a, b) => activityDate(b) - activityDate(a)).slice(0, 3);
+      for (const order of samples) {
+        if (!byOrder.has(order.id)) byOrder.set(order.id, []);
+        if (!full) forceRead.add(order.id);
+      }
+      if (full) {
+        report.orderScope.listedOrders = new Set(orders.items.map(order => order.id)).size;
+        report.orderScope.expectedDetails = byOrder.size;
+        report.orderScope.mode = 'full';
+        cache.etaObservations ||= {};
+      } else {
+        report.orderScope.recentSampleOrders = samples.length;
+        cache.historyCheckedAt = now;
+      }
     }
     cache.orders ||= {}; report.reusedOrderDetails = 0;
     for (const [id, evidence] of byOrder) {
       const orderRef = ref(id), fingerprint = hash(JSON.stringify([revision, evidence]));
-      if (!forceRead.has(id) && cache.orders[orderRef]?.fingerprint === fingerprint) { report.reusedOrderDetails++; continue; }
+      if (!full && !forceRead.has(id) && cache.orders[orderRef]?.fingerprint === fingerprint) { report.reusedOrderDetails++; continue; }
       assert.match(id, /^[a-f0-9]{32}$/);
-      const detail = safeDetail(await read(`/v1/diagnostics/orders/${id}`));
-      report.details.push(detail); cache.orders[orderRef] = { fingerprint, checkedAt: now };
+      const detail = await read(`/v1/diagnostics/orders/${id}`);
+      if (full) observeParcelEta(cache.etaObservations, detail, clock());
+      report.details.push(safeDetail(detail)); cache.orders[orderRef] = { fingerprint, checkedAt: now };
     }
     cache.issues ||= {};
     for (const task of tasks) {
@@ -123,6 +190,7 @@ export async function runRecognitionAudit({ get, previous = {}, now = Date.now()
     const failures = report.interactions.events.filter(event => event.failureSummary);
     report.interactions.uniqueFailures = new Set(failures.map(event => `${event.deviceKey}:${event.operationId}`)).size;
     report.interactions.uncorrelatedErrorRecords = report.interactions.events.filter(event => event.result === 'error' && !event.operationId).length;
+    if (full) report.eta = summarizeParcelEta(cache.etaObservations, clock());
     report.complete = true; cache.version = 1;
     return { report, cache };
   } catch (error) {
@@ -133,10 +201,13 @@ export async function runRecognitionAudit({ get, previous = {}, now = Date.now()
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const day = process.argv[2]; assert.match(day || '', /^\d{4}-\d{2}-\d{2}$/);
+  const full = process.argv[3] === '--full';
+  assert.ok(process.argv[3] === undefined || full, 'Expected --full or no mode switch');
   const base = process.env.PICKCODE_BASE_URL, token = process.env.PICKCODE_DIAGNOSTIC_TOKEN;
   assert.ok(base && token && !/\s/.test(token), 'Diagnostic configuration missing');
   assert.ok(['http:', 'https:'].includes(new URL(base).protocol));
-  const output = resolve('artifacts', `recognition-daily-${day}-incremental.json`), cacheFile = resolve('artifacts/recognition-audit-cache.json');
+  const mode = full ? 'full' : 'incremental';
+  const output = resolve('artifacts', `recognition-daily-${day}-${mode}.json`), cacheFile = resolve('artifacts/recognition-audit-cache.json');
   let previous = {}; try { previous = JSON.parse(readFileSync(cacheFile, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   let lastRequest = 0;
   const get = async path => {
@@ -146,10 +217,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (!response.ok) throw Object.assign(new Error('Diagnostic request failed'), { code: `HTTP_${response.status}` });
     return response.json();
   };
-  const { report, cache } = await runRecognitionAudit({ get, previous, scheduledAt: `${day}T09:30:00+08:00` });
+  const { report, cache } = await runRecognitionAudit({ get, previous, full, scheduledAt: `${day}T09:30:00+08:00` });
   mkdirSync(dirname(output), { recursive: true }); writeFileSync(output, JSON.stringify(report, null, 2) + '\n');
   if (report.complete) { writeFileSync(cacheFile + '.tmp', JSON.stringify(cache, null, 2) + '\n'); renameSync(cacheFile + '.tmp', cacheFile); }
   console.log(JSON.stringify({ complete: report.complete, serverVersion: report.serverVersion, requests: report.requests, activeSamples: report.activeSamples,
-    detailReads: report.details.length, reusedOrderDetails: report.reusedOrderDetails, uniqueFailures: report.interactions.uniqueFailures, failure: report.failure, output }));
+    detailReads: report.details.length, expectedDetails: report.orderScope?.expectedDetails, reusedOrderDetails: report.reusedOrderDetails,
+    uniqueFailures: report.interactions.uniqueFailures, eta: report.eta, failure: report.failure, output }));
   if (!report.complete) process.exitCode = 1;
 }

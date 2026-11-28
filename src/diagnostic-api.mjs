@@ -1,5 +1,5 @@
 import { fail, hash } from './security.mjs';
-import { nonPickupPlace } from './station-text.mjs';
+import { nonPickupPlace, safeStationValidationFailure } from './station-text.mjs';
 import './logistics-rules.js';
 
 const pick = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
@@ -14,7 +14,6 @@ const feedbackReasons = new Set([
   'INVALID_FEEDBACK', 'INVALID_STATION', 'INVALID_FRAGMENT', 'FEEDBACK_CONFLICT', 'SCOPE_FORBIDDEN', 'STATION_QUEUE_FULL', 'FEEDBACK_LIMIT',
 ]);
 const stationFailureCategories = new Set([
-  'JSON_PARSE', 'SCHEMA_FIELDS', 'TYPE_MISMATCH', 'ENUM_MISMATCH', 'CANDIDATE_NOT_FOUND', 'EVIDENCE_NOT_IN_INPUT', 'HARD_CONFLICT',
   'AI_INVALID_RESULT', 'AI_TIMEOUT', 'AI_REQUEST_FAILED', 'AI_ENDPOINT_BLOCKED', 'AI_HTTP_ERROR', 'AI_RESPONSE_TOO_LARGE',
   'AI_DETAIL_LIMIT', 'AI_CONFIG_CHANGED', 'AI_NOT_CONFIGURED', 'AI_AUTOMATIC_DISABLED', 'AI_CHANNEL_UNAVAILABLE',
   'AI_DEFAULT_MISSING', 'AI_CHANNEL_DISABLED', 'AI_CHANNEL_INCOMPLETE', 'SERVICE_STOPPING',
@@ -31,7 +30,8 @@ function stationShape(name, subLocation = '') {
 function diagnosticFeedback(item) {
   const receipt = item.receipt || {}, ruleReceipt = item.deviceRuleReceipt || {};
   const rejected = item.status === 'rejected';
-  const failureCategory = [item.failureCategory, item.analysis?.error?.validationFailure?.category, item.analysis?.error?.code]
+  const validation = safeStationValidationFailure(item.analysis?.error?.validationFailure);
+  const failureCategory = validation?.category ?? [item.failureCategory, item.analysis?.error?.code]
     .find(category => stationFailureCategories.has(category));
   return {
     feedbackRef: rejected ? feedbackRef('rejected', item.device?.id, item.id, item.revision, item.reasonCode)
@@ -46,6 +46,7 @@ function diagnosticFeedback(item) {
     candidateStatus: safeEnum(item.candidateStatus, ['pending', 'review', 'approved', 'failed', 'ignored', 'withdrawn', 'unknown']),
     analysisAttemptCount: safeCount(item.analysisAttemptCount ?? item.analysisAttempts?.length),
     ...(failureCategory ? { failureCategory } : {}),
+    ...(validation?.fields.length ? { failureFields: validation.fields } : {}),
     sourceStation: stationShape(receipt.stationName),
     targetStation: { ...stationShape(item.targetStationName || receipt.otherStationName || item.rule?.stationName, receipt.subLocation), selected: !!receipt.targetStationId },
     deviceRuleReceipt: { received: ruleReceipt.received === true, stationRulesVersion: safeCount(ruleReceipt.stationRulesVersion),

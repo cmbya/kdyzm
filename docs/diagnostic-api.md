@@ -26,7 +26,7 @@ Invoke-RestMethod -Uri "$env:PICKCODE_BASE_URL/v1/diagnostics/status" -Headers $
 
 站点反馈按反馈流水倒序返回 `{items, nextCursor}`。`limit` 默认 50，范围为 1–100。下一页将字符串游标 `nextCursor` 作为 `before` 传入，直到游标为 `null`。`from` 和 `to` 可按最近更新时间筛选，使用包含边界的 Unix 毫秒值，缺省或传 0 表示该侧不限。时间筛选会产生 `items` 为空但仍有下一页的情况。
 
-条目含 `feedbackRef`、`candidateRef`、反馈类型与状态、原因代码、版本、时间、已保存的分析次数和可用的失败类别。`sourceStation` 与 `targetStation` 只提供存在、通用名称、非取件场所、柜位和目标是否已选等布尔标记。`deviceRuleReceipt.effectStatus` 为 `unverified`，表示该回执只确认规则版本已收取。此接口只读取已保存的记录。
+条目含 `feedbackRef`、`candidateRef`、反馈类型与状态、原因代码、版本、时间、已保存的分析次数和可用的失败类别。站点校验保存了具体字段时，另提供白名单内的字段名（failureFields）。`sourceStation` 与 `targetStation` 只提供存在、通用名称、非取件场所、柜位和目标是否已选等布尔标记。`deviceRuleReceipt.effectStatus` 为 `unverified`，表示该回执只确认规则版本已收取。此接口只读取已保存的记录。
 
 诊断请求只有 GET 白名单；不支持的写方法返回 405，缺失/失效凭据返回 401，频控返回 429（每 IP 和每凭据各 120 次/分钟）。所有响应禁止缓存。HTTP OPTIONS 仅处理跨域预检，不返回诊断数据。
 
